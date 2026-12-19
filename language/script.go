@@ -149,6 +149,12 @@ func CompileScript(entry string, src Source, opts ScriptOptions) (*Script, []Dia
 	if err := s.checkConsts(); err != nil {
 		return fail(err)
 	}
+	s.fields = map[int][]Field{}
+	for name, sym := range c.modules[entry].exports {
+		if idx, ok := s.meta.Exports[name]; ok && sym.kind == symClass {
+			s.fields[idx] = describeFields(sym.class)
+		}
+	}
 	return s, nil
 }
 

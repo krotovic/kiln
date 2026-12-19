@@ -52,6 +52,11 @@ _, err = inst.Call("onUpdate", ctx, language.Num(0.1))
   `Declarations` only: to compile scripts for a host that runs them elsewhere (as [`kiln compile`](compiler.md) does),
   where its natives need no code and fail if a script calls one. Tools treat it like a module: its declarations are
   where go to definition leads, and `Analyze(name, …)` reads it on its own (hover and the outline in it).
+- **A class's fields for tools.** `Class.Fields()` lists a class's public fields, inherited ones first: each one's
+  name, its type as the language writes it, whether it is readonly, its doc comment and, when its declaration gives it
+  a constant (a number, a string, a bool or null), that `Default` as JSON, so an editor can show and set them. A
+  script read from its module (`LoadScript`) has no doc comments or defaults there; [`kiln compile`](compiler.md)
+  reports them for the default class.
 - **Interfaces for other runtimes.** `HostModule.Interfaces()` describes every interface a host module exports
   (`Interface.Meta()`: its members in order, each method's or field's type as `Satisfies` compares it and as messages
   write it), as JSON for the runtimes without the checker: the Rust one checks a class against it by the same rules.

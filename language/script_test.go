@@ -625,3 +625,51 @@ func TestInterfacesForOtherRuntimes(t *testing.T) {
 		t.Fatalf("Named = %+v", m)
 	}
 }
+
+func TestClassFields(t *testing.T) {
+	src := MapSource{"script/main": `class Base {
+  // Hit points.
+  health: number = 100
+}
+export default class Hero extends Base {
+  speed: number = -4.5
+  readonly label: string = "hero"
+  visible: boolean = true
+  target: Base = null
+  steps: number = 2 * 3
+  private secret: number = 1
+}
+`}
+	s, diags := CompileScript("script/main", src, ScriptOptions{})
+	if len(diags) > 0 {
+		t.Fatal(diags)
+	}
+	c, ok := s.DefaultClass()
+	if !ok {
+		t.Fatal("no default class")
+	}
+	var got []string
+	for _, f := range c.Fields() {
+		got = append(got, fmt.Sprintf("%s:%s:%v:%q:%s", f.Name, f.Type, f.Readonly, f.Doc, string(f.Default)))
+	}
+	want := []string{
+		`health:number:false:"Hit points.":100`,
+		`speed:number:false:"":-4.5`,
+		`label:string:true:"":"hero"`,
+		`visible:bool:false:"":true`,
+		`target:Base:false:"":null`,
+		`steps:number:false:"":`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("fields:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	// Read back from its module: names, types and readonly only
+	loaded, err := LoadScript(s.Module(), ScriptOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc, _ := loaded.DefaultClass()
+	if fs := lc.Fields(); len(fs) != 6 || fs[2].Name != "label" || !fs[2].Readonly || fs[0].Default != nil {
+		t.Errorf("loaded fields = %+v", fs)
+	}
+}

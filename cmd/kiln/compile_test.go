@@ -24,6 +24,9 @@ func bellRequest() Request {
 import { twice } from "script/util";
 export default class Tower implements Ringer {
   ring(times: number): string { log("ring"); return "dong x" + twice(times); }
+  // Bells it has.
+  bells: number = 3
+  private rung: number = 0
 }
 `,
 			"script/util":   "export function twice(n: number): number { return n * 2; }\n",
@@ -60,6 +63,8 @@ func TestCompileMatchesTheLibrary(t *testing.T) {
 	}
 	if c := got.DefaultClass; c == nil || c.Name != "Tower" || c.ConstructorParams != 0 || len(c.Unsatisfied) != 0 {
 		t.Errorf("default class = %+v", c)
+	} else if fields, _ := json.Marshal(c.Fields); string(fields) != `[{"name":"bells","type":"number","doc":"Bells it has.","default":3}]` {
+		t.Errorf("fields = %s", fields)
 	}
 	if strings.Join(resp.Imports["script/main"], ",") != "bell,script/util" || len(resp.Imports["script/util"]) != 0 ||
 		resp.Imports["script/nothing"] == nil {
