@@ -113,6 +113,8 @@ type Script struct {
 	hostClasses map[int]*classInfo // native classes by index
 	classIndex  map[*classInfo]int // and back
 	hostIfaces  map[string]*HostModule
+
+	fields map[int][]Field // the exported classes' public fields, by class index, when the checker made the script
 }
 
 // Module is the script compiled to WebAssembly, with its metadata: what the asset service stores and the
@@ -307,6 +309,73 @@ func (c *Class) Satisfies(i *Interface) string {
 		}
 		return member{}, false
 	})
+}
+
+// Field is a public field of a class, as tools show it: its name, its type as the language writes it, whether it is
+// readonly, its doc comment, and its Default value (JSON) when its declaration gives it a constant: a number, a
+// string, a bool or null.
+type Field struct {
+	Name     string          `json:"name"`
+	Type     string          `json:"type"`
+	Readonly bool            `json:"readonly,omitempty"`
+	Doc      string          `json:"doc,omitempty"`
+	Default  json.RawMessage `json:"default,omitempty"`
+}
+
+// Fields are the class's public fields, inherited ones first, in declaration order. A script read from its module
+// (rather than compiled here) has no doc comments and no defaults.
+func (c *Class) Fields() []Field {
+	if fs, ok := c.script.fields[c.idx]; ok {
+		return fs
+	}
+	out := []Field{}
+	for _, f := range c.meta().Fields {
+		if !f.Private {
+			out = append(out, Field{Name: f.Name, Type: f.Type.Name, Readonly: f.Readonly})
+		}
+	}
+	return out
+}
+
+// describeFields describes a class's public fields with what the checker knows of them.
+func describeFields(ci *classInfo) []Field {
+	out := []Field{}
+	for _, f := range ci.fields {
+		if f.private {
+			continue
+		}
+		d := Field{Name: f.name, Type: f.typ.String(), Readonly: f.readonly}
+		if f.decl != nil {
+			d.Doc = f.decl.doc
+		}
+		if v, ok := constantOf(f.init); ok {
+			d.Default, _ = json.Marshal(v)
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// constantOf is a field value's constant, when it is one.
+func constantOf(e irExpr) (any, bool) {
+	switch e := e.(type) {
+	case *irNum:
+		if math.IsInf(e.v, 0) || math.IsNaN(e.v) {
+			return nil, false
+		}
+		return e.v, true
+	case *irStr:
+		return e.s, true
+	case *irBool:
+		return e.v, true
+	case *irNull:
+		return nil, true
+	case *irNeg:
+		if n, ok := e.x.(*irNum); ok {
+			return -n.v, true
+		}
+	}
+	return nil, false
 }
 
 // ConstructorParams is how many arguments the class's constructor takes.
