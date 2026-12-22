@@ -193,6 +193,8 @@ func (fc *funcCtx) expr(n node, want *Type) (irExpr, *Type) {
 		return fc.newExpr(n)
 	case *arrayNode:
 		return fc.array(n, want)
+	case *mapNode:
+		return fc.mapLiteral(n, want)
 	case *awaitNode:
 		fc.errorf(n.pos, "await can't be part of an expression: put what it gives in a variable first (const x = await …)")
 		fc.expr(n.x, nil)
@@ -288,12 +290,18 @@ func (fc *funcCtx) binaryOp(op string, l, r irExpr, lt, rt *Type, pos int) (irEx
 	return &irArith{op: op[0], l: l, r: r, pos: pos}, typNumber
 }
 
-// args checks a call's arguments against params, each given its parameter's type as the type it wants.
-func (fc *funcCtx) args(pos int, what string, params []*Type, args []node) []irExpr {
-	if len(args) != len(params) {
-		fc.errorf(pos, "%s takes %s, not %d", what, plural(len(params)), len(args))
+// args checks a call's arguments against fn's parameters, each given its parameter's type as the type it wants. An
+// optional parameter left out gets its type's zero value.
+func (fc *funcCtx) args(pos int, what string, fn *funcInfo, args []node) []irExpr {
+	params := fn.params
+	if least := len(params) - fn.omit; len(args) < least || len(args) > len(params) {
+		want := plural(len(params))
+		if fn.omit > 0 {
+			want = fmt.Sprintf("%d to %s", least, plural(len(params)))
+		}
+		fc.errorf(pos, "%s takes %s, not %d", what, want, len(args))
 	}
-	out := make([]irExpr, len(args))
+	out := make([]irExpr, len(args), max(len(args), len(params)))
 	for i, a := range args {
 		var want *Type
 		if i < len(params) {
@@ -303,9 +311,31 @@ func (fc *funcCtx) args(pos int, what string, params []*Type, args []node) []irE
 		if want != nil && !assignable(t, want) {
 			fc.errorf(a.position(), "argument %d of %s is a %s, not a %s", i+1, what, t, want)
 		}
-		out[i] = e
+		out[i] = coerce(e, t, want, a.position())
+	}
+	for i := len(args); i < len(params); i++ {
+		out = append(out, zeroExpr(params[i]))
 	}
 	return out
+}
+
+// coerce puts a number or a bool that goes where a primitive is wanted in its text form.
+func coerce(e irExpr, t, want *Type, pos int) irExpr {
+	if want == nil || !want.any || (t.kind != tNumber && t.kind != tBool) {
+		return e
+	}
+	return &irStd{irBase{typString}, "str", []irExpr{e}, pos}
+}
+
+// zeroExpr is the code of a type's zero value.
+func zeroExpr(t *Type) irExpr {
+	if t.isRef() {
+		return &irNull{irBase{t}}
+	}
+	if t.primitive() {
+		return literal(zeroOf(t))
+	}
+	return bad
 }
 
 // call checks a call of a function by name: one of the module's, an imported one, or the standard library's.
@@ -350,7 +380,7 @@ func (fc *funcCtx) call(n *callNode) (irExpr, *Type) {
 		fc.c.resolveSig(fn, fn.decl, sym.mod)
 	}
 	fc.record(pos, n.name, fc.c.symbolRef(sym, false, aliasLoc(fc.m, sym, n.name)))
-	args := fc.args(pos, n.name, fn.params, n.args)
+	args := fc.args(pos, n.name, fn, n.args)
 	return &irCall{irBase{fn.result}, fn, args, pos}, fn.result
 }
 
@@ -438,6 +468,9 @@ func (fc *funcCtx) methodCall(n *methodCallNode) (irExpr, *Type) {
 		if !fc.canSee(fn.owner, fn.private) {
 			fc.errorf(pos, "%s is private to %s", n.name, fn.owner.name)
 		}
+		if fn.rest {
+			return fc.remoteCall(n, x, xt, fn)
+		}
 		owner = fn.owner.name
 	case tIface:
 		fn = xt.iface.methods[n.name]
@@ -454,7 +487,7 @@ func (fc *funcCtx) methodCall(n *methodCallNode) (irExpr, *Type) {
 		return bad, typInvalid
 	}
 	fc.record(pos, n.name, methodRef(owner, fn, false))
-	args := fc.args(pos, n.name, fn.params, n.args)
+	args := fc.args(pos, n.name, fn, n.args)
 	return &irMethod{irBase{fn.result}, x, fn, n.name, xt.kind == tIface, args, pos}, fn.result
 }
 
@@ -474,14 +507,14 @@ func (fc *funcCtx) superMethod(n *superMethodNode) (irExpr, *Type) {
 		return bad, typInvalid
 	}
 	fc.record(pos, n.name, methodRef(fn.owner.name, fn, false))
-	args := fc.args(pos, n.name, fn.params, n.args)
+	args := fc.args(pos, n.name, fn, n.args)
 	return &irSuper{irBase{fn.result}, fn, args, pos}, fn.result
 }
 
 // superCall checks super(args) at the start of a constructor.
 func (fc *funcCtx) superCall(n *superCallNode) irStmt {
 	super := fc.class.super
-	args := fc.args(n.pos, "super", super.ctor.params, n.args)
+	args := fc.args(n.pos, "super", super.ctor, n.args)
 	return &irSuperCall{ctor: super.ctor, args: args, pos: n.pos}
 }
 
@@ -505,7 +538,7 @@ func (fc *funcCtx) newExpr(n *newNode) (irExpr, *Type) {
 		if ci.ctor == nil {
 			return bad, typInvalid // it failed to resolve
 		}
-		args := fc.args(pos, "new "+ci.name, ci.ctor.params, n.args)
+		args := fc.args(pos, "new "+ci.name, ci.ctor, n.args)
 		return &irNew{irBase{t}, ci, args, pos}, t
 	}
 	fc.errorf(pos, "only classes and maps are made with new, not %s", t)
@@ -536,4 +569,45 @@ func (fc *funcCtx) array(n *arrayNode, want *Type) (irExpr, *Type) {
 	}
 	t := arrayOf(elem)
 	return &irArray{irBase{t}, items, pos}, t
+}
+
+// mapLiteral checks a map written out. Where a map is wanted, its entries go by that map's types; elsewhere they
+// give the map its own.
+func (fc *funcCtx) mapLiteral(n *mapNode, want *Type) (irExpr, *Type) {
+	var key, elem *Type
+	if want != nil && want.kind == tMap {
+		key, elem = want.key, want.elem
+	}
+	out := &irMap{pos: n.pos}
+	seen := map[Value]bool{}
+	for i, k := range n.keys {
+		ke := literal(k.v)
+		kt := ke.typeOf()
+		if key == nil {
+			key = kt
+		}
+		if !assignable(kt, key) {
+			fc.errorf(k.pos, "a map with %s keys can't have the %s key %s", key, kt, k.v.String())
+		}
+		if seen[k.v] {
+			fc.errorf(k.pos, "the key %s is given twice", k.v.String())
+		}
+		seen[k.v] = true
+		v := n.vals[i]
+		e, t := fc.expr(v, elem)
+		switch {
+		case elem == nil && t.kind != tNull:
+			elem = t
+		case elem == nil:
+		case !assignable(t, elem):
+			fc.errorf(v.position(), "a map of %s can't hold a %s", elem, t)
+		}
+		out.keys, out.vals = append(out.keys, ke), append(out.vals, coerce(e, t, elem, v.position()))
+	}
+	if key == nil || elem == nil {
+		fc.errorf(n.pos, "give the map a type, as in let m: Map<string, number> = {}")
+		return bad, typInvalid
+	}
+	out.t = mapOf(key, elem)
+	return out, out.t
 }

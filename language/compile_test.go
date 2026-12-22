@@ -208,6 +208,23 @@ export default class User {
 	if got, err := in.Call("again", tg); err != nil || got != Boolean(true) {
 		t.Fatalf("again() = %v, %v: the same host object must stay the same object", got, err)
 	}
+	// the host sets a field of a native class, or empties it
+	other, _ := host.Natives["tag"](&Call{}, Value{}, []Value{Str("other")})
+	if err := in.Set("held", other); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := in.Call("again", other); err != nil || got != Boolean(true) {
+		t.Fatalf("again() after Set = %v, %v", got, err)
+	}
+	if err := in.Set("held", Str("bell")); err == nil {
+		t.Fatal("Set took a string for a native class")
+	}
+	if err := in.Set("held", Value{kind: Null}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := in.Call("again", tg); err != nil || got != Boolean(false) {
+		t.Fatalf("again() after Set to null = %v, %v", got, err)
+	}
 }
 
 func TestNativeObjectsTheScriptDropsAreReleased(t *testing.T) {

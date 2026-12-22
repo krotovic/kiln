@@ -12,7 +12,8 @@ type checker struct {
 	modules map[string]*moduleInfo
 	order   []*moduleInfo // dependencies first
 	diags   []Diagnostic
-	rec     *recorder // what Analyze records; nil for CompileScript
+	rec     *recorder            // what Analyze records; nil for CompileScript
+	remotes map[string]*funcInfo // the calls to other scripts, by signature (remote.go)
 }
 
 type symKind uint8
@@ -353,6 +354,12 @@ func (c *checker) resolveType(m *moduleInfo, te *typeExpr) *Type {
 		t = typString
 	case "bool", "boolean":
 		t = typBool
+	case "primitive":
+		if m.host == nil {
+			c.errorf(m, te.pos, "primitive is only a type of the host's parameters: write number, string or bool")
+			return typInvalid
+		}
+		t = typAnyPrim
 	case "void":
 		c.errorf(m, te.pos, "void is only what a function returns")
 		return typInvalid
@@ -397,7 +404,9 @@ func (c *checker) resolveType(m *moduleInfo, te *typeExpr) *Type {
 			c.rec.add(m, te.pos, te.name, c.symbolRef(sym, false, aliasLoc(m, sym, te.name)))
 		}
 	}
-	if len(te.args) > 0 && te.name != "Map" && te.name != "Array" && te.name != "Promise" {
+	if t.kind == tClass && t.class.decl.param != "" && m.symbols[te.name].kind == symClass {
+		t = c.resolveRemote(m, t.class, te)
+	} else if len(te.args) > 0 && te.name != "Map" && te.name != "Array" && te.name != "Promise" {
 		c.errorf(m, te.pos, "%s takes no type arguments", te.name)
 	}
 	for range te.dims {
@@ -452,8 +461,15 @@ func (c *checker) resolveAlias(a *aliasInfo, m *moduleInfo) *Type {
 // resolveSig sets fn's parameter and result types from its declaration.
 func (c *checker) resolveSig(fn *funcInfo, d *funcDecl, m *moduleInfo) {
 	seen := map[string]bool{}
-	fn.params, fn.names = nil, nil
+	fn.params, fn.names, fn.omit = nil, nil, 0
+	if n := len(d.params); n > 0 && d.params[n-1].rest {
+		c.checkRest(fn, d, m)
+		return
+	}
 	for _, p := range d.params {
+		if p.optional {
+			fn.omit++
+		}
 		if seen[p.name] {
 			c.errorf(m, p.pos, "the parameter %s is declared twice", p.name)
 		}
@@ -655,7 +671,7 @@ func (c *checker) resolveClass(ci *classInfo) {
 		ctor.pos, ctor.decl = d.ctor.pos, d.ctor
 		c.resolveSig(ctor, d.ctor, m)
 	case ci.super != nil:
-		ctor.params, ctor.names = ci.super.ctor.params, ci.super.ctor.names
+		ctor.params, ctor.names, ctor.omit = ci.super.ctor.params, ci.super.ctor.names, ci.super.ctor.omit
 	}
 	ci.ctor = ctor
 	for _, it := range d.implements {

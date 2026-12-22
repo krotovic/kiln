@@ -4,10 +4,10 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::gofmt::format_number;
-use crate::script::TypeMeta;
+#[cfg(feature = "runtime")]
+use crate::held::{ScriptObject, ScriptPromise};
 
 /// The kind of a [`Value`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,7 +57,9 @@ pub(crate) enum Repr {
     Array(Arc<Vec<Value>>),
     Map(Arc<MapValue>),
     Native(NativeObject),
+    #[cfg(feature = "runtime")]
     Script(ScriptObject),
+    #[cfg(feature = "runtime")]
     Promise(ScriptPromise),
 }
 
@@ -122,7 +124,9 @@ impl Value {
             Repr::Null => Kind::Null,
             Repr::Array(_) => Kind::Array,
             Repr::Map(_) => Kind::Map,
-            Repr::Native(_) | Repr::Script(_) | Repr::Promise(_) => Kind::Object,
+            Repr::Native(_) => Kind::Object,
+            #[cfg(feature = "runtime")]
+            Repr::Script(_) | Repr::Promise(_) => Kind::Object,
         }
     }
 
@@ -188,6 +192,7 @@ impl Value {
     pub fn class_name(&self) -> Option<&str> {
         match &self.0 {
             Repr::Native(o) => Some(o.class()),
+            #[cfg(feature = "runtime")]
             Repr::Script(o) => Some(&o.0.class_name),
             _ => None,
         }
@@ -209,7 +214,9 @@ impl fmt::Display for Value {
             Repr::Array(_) => f.write_str("[array]"),
             Repr::Map(_) => f.write_str("[map]"),
             Repr::Native(o) => write!(f, "[{}]", o.class()),
+            #[cfg(feature = "runtime")]
             Repr::Script(o) => write!(f, "[{}]", o.0.class_name),
+            #[cfg(feature = "runtime")]
             Repr::Promise(_) => f.write_str("[Promise]"),
         }
     }
@@ -239,7 +246,9 @@ impl PartialEq for Value {
             (Repr::Array(a), Repr::Array(b)) => a == b,
             (Repr::Map(a), Repr::Map(b)) => a.keys == b.keys && a.vals == b.vals,
             (Repr::Native(a), Repr::Native(b)) => a.same(b),
+            #[cfg(feature = "runtime")]
             (Repr::Script(a), Repr::Script(b)) => Arc::ptr_eq(&a.0, &b.0),
+            #[cfg(feature = "runtime")]
             (Repr::Promise(a), Repr::Promise(b)) => Arc::ptr_eq(&a.0.0, &b.0.0),
             _ => false,
         }
@@ -372,51 +381,5 @@ impl NativeObject {
 
     pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.0) as *const () as usize
-    }
-}
-
-/// An object of a script the host holds, by its handle in its instance.
-#[derive(Clone)]
-pub(crate) struct ScriptObject(pub(crate) Arc<ScriptRef>);
-
-pub(crate) struct ScriptRef {
-    pub(crate) instance: u64,
-    pub(crate) handle: AtomicI32,
-    pub(crate) class: usize,
-    pub(crate) class_name: Arc<str>,
-}
-
-impl ScriptObject {
-    pub(crate) fn handle(&self) -> i32 {
-        self.0.handle.load(Ordering::Relaxed)
-    }
-}
-
-/// A promise a native made, as the script gets it.
-#[derive(Clone)]
-pub(crate) struct ScriptPromise(pub(crate) Resolver);
-
-/// Settles a promise a native made ([`crate::Call::new_promise`]). Resolving and rejecting run, under fresh
-/// budgets, what waited for it, so they are calls into the instance: they come between its other calls, never from
-/// inside a native. A promise settles once; settling it again does nothing.
-#[derive(Clone)]
-pub struct Resolver(pub(crate) Arc<ResolverInner>);
-
-pub(crate) struct ResolverInner {
-    pub(crate) instance: u64,
-    /// 0 once it settled
-    pub(crate) handle: AtomicI32,
-    pub(crate) value: TypeMeta,
-    pub(crate) err: Option<TypeMeta>,
-}
-
-impl Resolver {
-    pub(crate) fn handle(&self) -> i32 {
-        self.0.handle.load(Ordering::Relaxed)
-    }
-
-    /// Whether the promise hasn't settled.
-    pub fn pending(&self) -> bool {
-        self.handle() != 0
     }
 }

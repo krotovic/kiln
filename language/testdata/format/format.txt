@@ -112,3 +112,31 @@ async function buy(n: number): Promise<number, ShopError> {
   if (err != null) { return err }
   return v
 }
+
+=== maps and optional parameters
+-- in --
+export function f(a:number,b?:Map<string,number>):number{
+const m={a:1,"b c":a>1?2:3}
+return g({x:1},{})
+}
+-- want --
+export function f(a: number, b?: Map<string, number>): number {
+  const m = { a: 1, "b c": a > 1 ? 2 : 3 }
+  return g({ x: 1 }, {})
+}
+
+=== the host's types with a type
+-- in --
+import {Remote} from "test"
+type Shops=Remote<Shop>
+class A{
+private shop:Remote<Shop> =null
+f(a:Remote<Shop>,b:number):bool{return b<this.n||b>3}
+}
+-- want --
+import { Remote } from "test"
+type Shops = Remote<Shop>
+class A {
+  private shop: Remote<Shop> = null
+  f(a: Remote<Shop>, b: number): bool { return b < this.n || b > 3 }
+}

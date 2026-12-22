@@ -563,12 +563,21 @@ export class Instance {
     return ({ n: "number", s: "string", b: "bool" } as Record<string, "number" | "string" | "bool">)[f.type.k] ?? null;
   }
 
-  /** Sets the instance's public number, string or bool field name (readonly ones included) */
-  set(name: string, v: number | string | boolean): void {
+  /**
+   * Sets the instance's public number, string or bool field name, or one of a native class (readonly ones included).
+   * A native class's field takes the host's objects of that class, and null.
+   */
+  set(name: string, v: number | string | boolean | NativeObject | null): void {
     const f = this.field(name);
     const cm = this.script.meta.classes[this.cls];
-    if (!f || this.fieldKind(name) === null) throw new Error(`${cm.name} has no field ${name} of a number, string or bool`);
-    if (!fits(v, f.type)) throw new Error(`${cm.name}.${name} is a ${f.type.name}, not a ${kindOf(v)}`);
+    const fc = f && !f.private && f.type.k === "c" ? this.script.meta.classes[f.type.c ?? 0] : undefined;
+    if (!f || (this.fieldKind(name) === null && !fc?.native)) {
+      throw new Error(`${cm.name} has no field ${name} of a number, string, bool or native class`);
+    }
+    const right = fc
+      ? v === null || (v instanceof NativeObject && v.className === fc.name && v.host.name === fc.module)
+      : fits(v, f.type);
+    if (!right) throw new Error(`${cm.name}.${name} is a ${f.type.name}, not a ${kindOf(v)}`);
     this.begin();
     const raw = this.run(() => this.toWasm(v, f.type));
     const addr = (this.ex.__handle_get(this.self) >>> 0) + f.offset;

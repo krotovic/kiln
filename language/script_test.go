@@ -99,6 +99,15 @@ export native error class ProbeError {
 export native function later(v: number): Promise<number, ProbeError>
 export native function laterText(s: string): Promise<string>
 export native function failLater(code: string): Promise<number, ProbeError>
+// describe writes the entries it gets as key=value, then more
+export native function describe(entries?: Map<string, primitive>, more?: primitive): string
+// remote stands for another script, whose methods the harness answers after main: sum adds its numbers, list gives
+// its arguments back, fail fails, and anything else answers its name and arguments as text
+export native function remote(name: string): Remote
+export native class Remote<T> {
+  readonly name: string
+  call(method: string, ...args: T): Promise<T, ProbeError>
+}
 `,
 		Natives: map[string]NativeFunc{
 			"log": func(c *Call, _ Value, args []Value) (Value, error) {
@@ -127,6 +136,46 @@ export native function failLater(code: string): Promise<number, ProbeError>
 			},
 			"ProbeError.code": func(_ *Call, this Value, _ []Value) (Value, error) {
 				return Str(this.Payload().(string)), nil
+			},
+			"describe": func(_ *Call, _ Value, args []Value) (Value, error) {
+				var parts []string
+				if m, ok := args[0].ref.(*mapVal); ok {
+					for i, k := range m.keys {
+						parts = append(parts, k.str+"="+m.vals[i].str)
+					}
+				}
+				return Str(strings.Join(parts, ";") + "|" + args[1].str), nil
+			},
+			"remote": func(_ *Call, _ Value, args []Value) (Value, error) {
+				return probeHost.Object("Remote", args[0].str)
+			},
+			"Remote.name": func(_ *Call, this Value, _ []Value) (Value, error) {
+				return Str(this.Payload().(string)), nil
+			},
+			"Remote.call": func(c *Call, this Value, args []Value) (Value, error) {
+				return later(c, func(r *Resolver) error {
+					switch args[0].str {
+					case "sum":
+						n := 0.0
+						for _, a := range args[1:] {
+							n += a.num
+						}
+						return r.Resolve(Num(n))
+					case "list":
+						return r.Resolve(ArrayOf(args[1:]...))
+					case "fail":
+						e, err := probeHost.Object("ProbeError", this.Payload().(string))
+						if err != nil {
+							return err
+						}
+						return r.Reject(e)
+					}
+					parts := []string{args[0].str}
+					for _, a := range args[1:] {
+						parts = append(parts, a.String())
+					}
+					return r.Resolve(Str(strings.Join(parts, " ")))
+				})
 			},
 			"probe": func(_ *Call, _ Value, args []Value) (Value, error) {
 				return probeHost.Object("Probe", args[0].str)

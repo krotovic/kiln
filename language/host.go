@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -334,6 +335,18 @@ func (c *Class) Fields() []Field {
 			out = append(out, Field{Name: f.Name, Type: f.Type.Name, Readonly: f.Readonly})
 		}
 	}
+	return out
+}
+
+// Methods are the names of the class's public methods, inherited ones included, sorted.
+func (c *Class) Methods() []string {
+	out := []string{}
+	for name, m := range c.meta().Methods {
+		if !m.Private {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -790,17 +803,30 @@ func (in *Instance) field(name string) *fieldMeta {
 	return nil
 }
 
-// Set sets the instance's public field name (a number, string or bool field, readonly ones included) to v.
+// Set sets the instance's public field name (a number, string or bool field, or one of a native class, readonly
+// ones included) to v. A native class's field takes the host's objects of that class, and null.
 func (in *Instance) Set(name string, v Value) error {
 	kind, ok := in.FieldKind(name)
 	cm := in.script.meta.Classes[in.class]
-	if !ok {
-		return fmt.Errorf("%s has no field %s of a number, string or bool", cm.Name, name)
-	}
-	if v.kind != kind {
-		return fmt.Errorf("%s.%s is a %s, not a %s", cm.Name, name, kind, v.Kind())
-	}
 	f := in.field(name)
+	switch {
+	case ok:
+		if v.kind != kind {
+			return fmt.Errorf("%s.%s is a %s, not a %s", cm.Name, name, kind, v.Kind())
+		}
+	case f != nil && !f.Private && f.Type.K == "c" && in.script.meta.Classes[f.Type.C].Native:
+		o, isObject := v.ref.(*object)
+		fits := v.kind == Null
+		if isObject {
+			cls, known := in.script.classIndex[o.class]
+			fits = known && cls == f.Type.C
+		}
+		if !fits {
+			return fmt.Errorf("%s.%s is a %s, not a %s", cm.Name, name, f.Type.Name, v.Kind())
+		}
+	default:
+		return fmt.Errorf("%s has no field %s of a number, string, bool or native class", cm.Name, name)
+	}
 	in.begin()
 	raw, err := in.toWasm(v, f.Type)
 	if err != nil {

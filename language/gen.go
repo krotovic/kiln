@@ -604,7 +604,12 @@ func (g *gen) nativeFunc(fn *funcInfo) *wasm.Func {
 	}
 	f := g.m.Func("native "+name, sigOf(fn, this))
 	g.natives[fn] = f
-	id := g.nativeMeta(fn.mod.id, name, this, fn.params, fn.result)
+	key := name
+	if fn.rest {
+		// Each signature it is called with is a native of its own.
+		key += canonSig(fn)
+	}
+	id := g.nativeMeta(fn.mod.id, name, key, this, fn.params, fn.result)
 	g.emitNative(f, id, true)
 	return f
 }
@@ -617,13 +622,13 @@ func (g *gen) getterFunc(fi *fieldInfo) *wasm.Func {
 	name := fi.owner.name + "." + fi.name
 	f := g.m.Func("native "+name, wasm.FuncType{Params: []wasm.ValType{wasm.I32}, Results: []wasm.ValType{wt(fi.typ)}})
 	g.getters[fi] = f
-	id := g.nativeMeta(fi.mod.id, name, true, nil, fi.typ)
+	id := g.nativeMeta(fi.mod.id, name, name, true, nil, fi.typ)
 	g.emitNative(f, id, false)
 	return f
 }
 
-func (g *gen) nativeMeta(host, name string, this bool, params []*Type, result *Type) int {
-	key := host + ":" + name
+func (g *gen) nativeMeta(host, name, key string, this bool, params []*Type, result *Type) int {
+	key = host + ":" + key
 	if id, ok := g.nativeID[key]; ok {
 		return id
 	}

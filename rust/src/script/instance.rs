@@ -14,7 +14,8 @@ use super::meta::{
 };
 use super::{Error, Script, ScriptInner, plural};
 use crate::gofmt::{format_message, format_number, parse_number, quote};
-use crate::value::{Kind, NativeObject, Repr, Resolver, ResolverInner, ScriptObject, ScriptPromise, ScriptRef, Value};
+use crate::held::{Resolver, ResolverInner, ScriptObject, ScriptPromise, ScriptRef};
+use crate::value::{Kind, NativeObject, Repr, Value};
 
 /// The most promises an instance's natives made that the host hasn't settled yet.
 pub const MAX_PENDING_PROMISES: usize = 64;
@@ -910,16 +911,37 @@ impl Instance {
         }
     }
 
-    /// Sets the instance's public field name (a number, string or bool field, readonly ones included) to v.
+    /// The native class of the instance's public field name, when it is of one.
+    fn field_native(&self, name: &str) -> Option<&super::meta::ClassMeta> {
+        let f = self.field(name).filter(|f| !f.private && f.typ.is("c"))?;
+        self.script.0.meta.classes.get(f.typ.c).filter(|cm| cm.native)
+    }
+
+    /// Sets the instance's public field name (a number, string or bool field, or one of a native class, readonly
+    /// ones included) to v. A native class's field takes the host's objects of that class, and null.
     pub fn set(&mut self, name: &str, v: Value) -> Result<(), Error> {
         let cname = self.class_meta().map(|cm| cm.name.clone()).unwrap_or_default();
-        let Some(kind) = self.field_kind(name) else {
+        if let Some(kind) = self.field_kind(name) {
+            if v.kind() != kind {
+                return Err(Error::host(format!("{cname}.{name} is a {kind}, not a {}", v.kind())));
+            }
+        } else if let Some(cm) = self.field_native(name) {
+            let fits = match &v.0 {
+                Repr::Null => true,
+                Repr::Native(o) => o.class() == cm.name && o.host() == cm.module,
+                _ => false,
+            };
+            if !fits {
+                return Err(Error::host(format!(
+                    "{cname}.{name} is a {}, not a {}",
+                    cm.name,
+                    v.kind()
+                )));
+            }
+        } else {
             return Err(Error::host(format!(
-                "{cname} has no field {name} of a number, string or bool"
+                "{cname} has no field {name} of a number, string, bool or native class"
             )));
-        };
-        if v.kind() != kind {
-            return Err(Error::host(format!("{cname}.{name} is a {kind}, not a {}", v.kind())));
         }
         let script = self.script.clone();
         let f = script.0.meta.classes[self.store.data().class.unwrap_or_default()]

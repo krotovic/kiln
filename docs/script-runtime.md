@@ -52,6 +52,11 @@ _, err = inst.Call("onUpdate", ctx, language.Num(0.1))
   `Declarations` only: to compile scripts for a host that runs them elsewhere (as [`kiln compile`](compiler.md) does),
   where its natives need no code and fail if a script calls one. Tools treat it like a module: its declarations are
   where go to definition leads, and `Analyze(name, …)` reads it on its own (hover and the outline in it).
+- **Calls to other scripts.** A native class may take one type parameter, and its methods a rest of arguments of that
+  type: `export native class Script<T> { call(method: string, ...args: T): Promise<T, CallError> }`. The native
+  (`"Script.call"`) gets the method's name and then each argument as a value of its own type, and settles the promise
+  with the method's result; its type is checked then, as every promise's is. An object without a type wants a string: the
+  result in its text form. Each signature a script uses is a native of its own in the module, under the same name.
 - **A class's fields for tools.** `Class.Fields()` lists a class's public fields, inherited ones first: each one's
   name, its type as the language writes it, whether it is readonly, its doc comment and, when its declaration gives it
   a constant (a number, a string, a bool or null), that `Default` as JSON, so an editor can show and set them. A
@@ -69,7 +74,7 @@ _, err = inst.Call("onUpdate", ctx, language.Num(0.1))
   from; `Script.Call` calls an exported function.
 - **`*Instance`** is an object the host keeps and calls into, under fresh budgets each call, with a module instance of
   its own; it belongs to one goroutine at a time, and `Close` frees it. `FieldKind` and `Set` set its public number,
-  string and bool fields; `HasMethod` tells whether it has a method (an optional one, say). Run-time errors are
+  string and bool fields, and `Set` those of a native class, which take the host's objects or null; `HasMethod` tells whether it has a method (an optional one, say). Run-time errors are
   `*language.ScriptError`, which matches `language.ErrEval`.
 - **Values across the boundary.** Numbers, strings and bools cross as themselves, arrays and maps as copies, and
   objects by reference: the host's native objects (`HostModule.Object`), which keep their identity in the script, and
@@ -129,7 +134,8 @@ inst.call("onUpdate", hostObject(ui, "Context", ctx), 0.1);
 ### Embedding (Rust)
 
 Rust servers run compiled modules with the crate `kiln` (`rust/`, from this repository as a Git dependency), on
-wasmtime, the same way. Rust has no compiler: modules come from the Go one (the asset service, say).
+wasmtime, the same way. Rust has no compiler: modules come from the Go one (the asset service, say). The crate's feature
+`runtime`, on by default, is this; without it only the expressions are built, for the browser too.
 
 ```rust
 use kiln::{HostModule, Interface, Value, load_script};

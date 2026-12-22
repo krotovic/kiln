@@ -28,12 +28,15 @@ type Type struct {
 	key   *Type // maps' keys, promises' errors (nil: it can't fail)
 	class *classInfo
 	iface *ifaceInfo
+	of    *Type // the script a native class with a type parameter stands for (remote.go); nil: not said
+	any   bool  // the primitive type: a string (its kind) that takes numbers and bools too, in their text form
 }
 
 var (
 	typInvalid = &Type{kind: tInvalid}
 	typNumber  = &Type{kind: tNumber}
 	typString  = &Type{kind: tString}
+	typAnyPrim = &Type{kind: tString, any: true}
 	typBool    = &Type{kind: tBool}
 	typVoid    = &Type{kind: tVoid}
 	typNull    = &Type{kind: tNull}
@@ -50,6 +53,9 @@ func (t *Type) String() string {
 	case tNumber:
 		return "number"
 	case tString:
+		if t.any {
+			return "primitive"
+		}
 		return "string"
 	case tBool:
 		return "bool"
@@ -62,6 +68,9 @@ func (t *Type) String() string {
 	case tMap:
 		return "Map<" + t.key.String() + ", " + t.elem.String() + ">"
 	case tClass:
+		if t.of != nil {
+			return t.class.name + "<" + t.of.String() + ">"
+		}
 		return t.class.name
 	case tIface:
 		return t.iface.name
@@ -122,7 +131,7 @@ func identical(a, b *Type) bool {
 	case tMap:
 		return identical(a.key, b.key) && identical(a.elem, b.elem)
 	case tClass:
-		return a.class == b.class
+		return a.class == b.class && (a.of == nil) == (b.of == nil) && (a.of == nil || identical(a.of, b.of))
 	case tIface:
 		return a.iface == b.iface
 	case tPromise:
@@ -136,7 +145,8 @@ func identical(a, b *Type) bool {
 
 // assignable reports whether a value of type from may go where a to is expected: the same type, null into a
 // reference, a class into its base classes, a class or interface into an interface it satisfies, and a promise
-// that can't fail where one of the same value may fail.
+// that can't fail where one of the same value may fail. A host's object for another script goes where one of a known
+// type is wanted: the host finds out when a call doesn't fit.
 func assignable(from, to *Type) bool {
 	if from.kind == tInvalid || to.kind == tInvalid || identical(from, to) {
 		return true
@@ -144,10 +154,13 @@ func assignable(from, to *Type) bool {
 	if from.kind == tNull {
 		return to.isRef()
 	}
+	if to.any {
+		return from.primitive()
+	}
 	switch to.kind {
 	case tClass:
 		if from.kind == tClass {
-			return from.class.isA(to.class)
+			return from.class.isA(to.class) && (from.of == nil || to.of == nil || identical(from.of, to.of))
 		}
 	case tIface:
 		if from.kind == tClass {
@@ -216,6 +229,7 @@ type funcInfo struct {
 	decl     *funcDecl
 	params   []*Type
 	names    []string
+	omit     int     // how many of the last parameters a call may leave out (name?: T)
 	result   *Type   // typVoid for none
 	locals   []*Type // its variables' types by slot, its parameters first
 	body     *irBlock
@@ -224,6 +238,7 @@ type funcInfo struct {
 	private  bool
 	optional bool // an interface's optional method
 	async    bool // returns a promise its body settles, and may await
+	rest     bool // a call to another script's method (remote.go)
 }
 
 func (f *funcInfo) sameSignature(g *funcInfo) bool {
@@ -241,7 +256,14 @@ func (f *funcInfo) sameSignature(g *funcInfo) bool {
 func (f *funcInfo) signature() string {
 	parts := make([]string, len(f.params))
 	for i, p := range f.params {
-		parts[i] = f.names[i] + ": " + p.String()
+		parts[i] = f.names[i]
+		if i >= len(f.params)-f.omit {
+			parts[i] += "?"
+		}
+		parts[i] += ": " + p.String()
+	}
+	if f.rest && len(parts) == 1 {
+		parts = append(parts, "...args")
 	}
 	return "(" + strings.Join(parts, ", ") + "): " + f.result.String()
 }

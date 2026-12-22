@@ -1,0 +1,175 @@
+Calls to other scripts, through a native class with a type parameter. The harness answers the calls of test's Remote
+once main returned: sum, list and fail as their names say, anything else with its name and arguments as text.
+
+=== a handle of no type takes any method and arguments, and answers with text
+-- script/main --
+import { log, remote } from "test"
+async function run(): Promise<void> {
+  const shop = remote("shop")
+  const [a, err] = await shop.call("greet", "Ana", 2, true)
+  log(a + " " + str(err == null))
+  const [b, failed] = await shop.call("fail")
+  log("'" + b + "' " + failed.code)
+}
+export function main(): string {
+  run()
+  return remote("shop").name
+}
+-- want --
+"shop"
+-- logs --
+greet Ana 2 true true
+'' shop
+
+=== a handle of a script's type checks the method, its arguments and its result
+-- script/shop --
+import { Probe } from "test"
+export interface Shop {
+  sum(a: number, b?: number): number
+  list(a: string, b: string): string[]
+  buy(item: string, by: Probe): string
+  close(): void
+}
+-- script/main --
+import { log, probe, remote, Remote } from "test"
+import { Shop } from "script/shop"
+class User {
+  private shop: Remote<Shop> = null
+  async run(): Promise<void> {
+    this.shop = remote("shop")
+    const [n, e1] = await this.shop.call("sum", 2, 3.5)
+    const [one, e2] = await this.shop.call("sum", 1)
+    log(str(n + one))
+    const [names, e3] = await this.shop.call("list", "a", "b")
+    log(names.join("+"))
+    const [_, e4] = await this.shop.call("close")
+    log(str(e4 == null))
+  }
+}
+export function main(): number {
+  const u = new User()
+  u.run()
+  return 0
+}
+-- logs --
+6.5
+a+b
+true
+
+=== a class is a type too, and an async method without a value answers at once
+-- script/main --
+import { log, remote, Remote } from "test"
+export class Shop {
+  private secret: number = 1
+  list(xs: number[]): number[][] { return [xs] }
+  async restock(): Promise<void> {}
+}
+async function run(shop: Remote<Shop>): Promise<void> {
+  const [all, err] = await shop.call("list", [1, 2])
+  log(str(all[0][1]))
+  const [_, late] = await shop.call("restock")
+  log(str(late == null))
+}
+export function main(): number {
+  run(remote("shop"))
+  return 0
+}
+-- logs --
+2
+true
+
+=== a method the script doesn't have
+-- script/main --
+import { remote, Remote } from "test"
+class Shop { private buy(): void {} }
+export function main(): number {
+  const s: Remote<Shop> = remote("shop")
+  s.call("buy")
+  return 0
+}
+-- compile error --
+script/main:5:10: Shop has no public method buy
+
+=== an argument of the wrong type
+-- script/main --
+import { remote, Remote } from "test"
+interface Shop { buy(item: string): void }
+export function main(): number {
+  const s: Remote<Shop> = remote("shop")
+  s.call("buy", 3)
+  return 0
+}
+-- compile error --
+argument 1 of buy is a number, not a string
+
+=== the method of a typed handle is named in quotes
+-- script/main --
+import { remote, Remote } from "test"
+interface Shop { buy(item: string): void }
+export function main(): number {
+  const s: Remote<Shop> = remote("shop")
+  const name = "buy"
+  s.call(name, "x")
+  return 0
+}
+-- compile error --
+name the method of Shop in quotes
+
+=== a script's own objects don't go to another script
+-- script/main --
+import { remote } from "test"
+class Cart {}
+export function main(): number {
+  remote("shop").call("buy", new Cart())
+  return 0
+}
+-- compile error --
+argument 2 of call is a Cart: only numbers, strings, bools, the host's objects
+
+=== nor back
+-- script/main --
+import { remote, Remote } from "test"
+class Cart {}
+interface Shop { cart(): Cart }
+export function main(): number {
+  const s: Remote<Shop> = remote("shop")
+  s.call("cart")
+  return 0
+}
+-- compile error --
+cart returns a Cart: only numbers
+
+=== a method that waits answers no call
+-- script/main --
+import { remote, Remote } from "test"
+class Shop { async price(): Promise<number> { return 1 } }
+export function main(): number {
+  const s: Remote<Shop> = remote("shop")
+  s.call("price")
+  return 0
+}
+-- compile error --
+price is async: only a method that returns its value at once answers a call
+
+=== handles of different types aren't one another's
+-- script/main --
+import { remote, Remote } from "test"
+interface Shop { buy(): void }
+interface Bank { pay(): void }
+export function main(): number {
+  const s: Remote<Shop> = remote("shop")
+  const b: Remote<Bank> = s
+  return 0
+}
+-- compile error --
+b is a Remote<Shop>, not a Remote<Bank>
+
+=== what a handle's type can be
+-- script/main --
+import { Remote } from "test"
+export function main(): number {
+  let s: Remote<string> = null
+  return 0
+}
+-- compile error --
+Remote takes the class or interface of a script, not string

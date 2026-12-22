@@ -366,7 +366,7 @@ func classRef(ci *classInfo, decl bool) Ref {
 	}
 	if ci.ctor != nil && !ci.native {
 		doc := funcDoc(ci.ctor)
-		ref.Signature = signatureOf("new "+ci.name, &funcInfo{params: ci.ctor.params, names: ci.ctor.names, result: ci.typ}, doc)
+		ref.Signature = signatureOf("new "+ci.name, &funcInfo{params: ci.ctor.params, names: ci.ctor.names, omit: ci.ctor.omit, result: ci.typ}, doc)
 	}
 	return ref
 }

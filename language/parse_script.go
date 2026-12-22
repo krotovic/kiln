@@ -20,12 +20,13 @@ var keywords = map[string]bool{
 //	import  = "import" ( name [ "," names ] | names ) "from" string [ ";" ]   (a lone name is the default export)
 //	names   = "{" name [ "as" name ] { "," name [ "as" name ] } "}"
 //	decl    = class | interface | "type" name "=" type | function | "const" name [ ":" type ] "=" cond
-//	class   = [ "native" ] [ "error" ] "class" name [ "extends" name ] [ "implements" name { "," name } ]
+//	class   = [ "native" ] [ "error" ] "class" name [ "<" name ">" ] [ "extends" name ]
+//	          [ "implements" name { "," name } ]
 //	          "{" { member } "}"
 //	member  = { "private" | "readonly" } ( name [ "?" ] ":" type [ "=" cond ] | [ "async" ] name params [ ":" type ]
 //	          block | "constructor" params block )
 //	function = [ "native" ] [ "async" ] "function" name params [ ":" type ] ( block | ";" )
-//	params  = "(" [ name ":" type { "," name ":" type } ] ")"
+//	params  = "(" [ name [ "?" ] ":" type { "," name [ "?" ] ":" type } ] [ "," "..." name ":" type ] ")"
 //	stmt    = block | "let" | "const" ... | "if" | "while" | "for" | "break" | "continue" | "return" [ cond ]
 //	          | target ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) cond | target ( "++" | "--" ) | cond
 //	let     = ( "let" | "const" ) ( name [ ":" type ] [ "=" cond ] | "[" name "," name "]" "=" cond )
@@ -331,6 +332,20 @@ func (p *parser) classDecl(native bool) (*classDecl, error) {
 		return nil, err
 	}
 	c := &classDecl{pos: n.pos, name: n.text, native: native}
+	if p.isOp("<") {
+		if !native {
+			return nil, compileErr(p.peek().pos, "a class takes no types: only the host's do")
+		}
+		p.next()
+		t, err := p.name("the type parameter's name")
+		if err != nil {
+			return nil, err
+		}
+		c.param = t.text
+		if _, err := p.op(">"); err != nil {
+			return nil, err
+		}
+	}
 	if p.isWord("extends") {
 		p.next()
 		if c.extends, err = p.typeExpr(); err != nil {
@@ -463,7 +478,7 @@ func (p *parser) function(native bool) (*funcDecl, error) {
 func (p *parser) funcRest(n token, native bool) (*funcDecl, error) {
 	f := &funcDecl{pos: n.pos, name: n.text}
 	var err error
-	if f.params, err = p.params(); err != nil {
+	if f.params, err = p.params(native); err != nil {
 		return nil, err
 	}
 	if p.isOp(":") {
@@ -485,18 +500,30 @@ func (p *parser) funcRest(n token, native bool) (*funcDecl, error) {
 	return f, err
 }
 
-func (p *parser) params() ([]paramDecl, error) {
+func (p *parser) params(native bool) ([]paramDecl, error) {
 	if _, err := p.op("("); err != nil {
 		return nil, err
 	}
 	var out []paramDecl
 	for !p.isOp(")") {
+		rest := p.isOp("...")
+		if rest {
+			if t := p.next(); !native {
+				return nil, compileErr(t.pos, "a function takes no rest of arguments: take an array")
+			}
+		}
 		n, err := p.name("a parameter")
 		if err != nil {
 			return nil, err
 		}
-		if p.isOp("?") {
-			return nil, compileErr(p.peek().pos, "parameters can't be optional")
+		if len(out) > 0 && out[len(out)-1].rest {
+			return nil, compileErr(n.pos, "nothing follows the rest of the arguments")
+		}
+		optional := p.isOp("?")
+		if optional {
+			p.next()
+		} else if len(out) > 0 && out[len(out)-1].optional {
+			return nil, compileErr(n.pos, "the parameter %s follows an optional one, so it must be optional too", n.text)
 		}
 		if !p.isOp(":") {
 			return nil, compileErr(p.peek().pos, "the parameter %s needs a type", n.text)
@@ -506,7 +533,7 @@ func (p *parser) params() ([]paramDecl, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, paramDecl{pos: n.pos, name: n.text, typ: typ})
+		out = append(out, paramDecl{pos: n.pos, name: n.text, typ: typ, optional: optional, rest: rest})
 		if !p.isOp(",") {
 			break
 		}
@@ -560,7 +587,7 @@ func (p *parser) interfaceDecl() (*interfaceDecl, error) {
 				return nil, compileErr(mn.pos, "a method can't be readonly")
 			}
 			m := &funcDecl{pos: mn.pos, name: mn.text, optional: optional, doc: doc}
-			if m.params, err = p.params(); err != nil {
+			if m.params, err = p.params(false); err != nil {
 				return nil, err
 			}
 			if p.isOp(":") {
