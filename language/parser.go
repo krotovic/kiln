@@ -244,6 +244,9 @@ func (p *parser) primary() (node, error) {
 			}
 			return &arrayNode{scriptExpr{t.pos}, items}, p.count(t.pos)
 		}
+		if p.script && t.text == "{" {
+			return p.mapLiteral(t)
+		}
 		if t.text == "(" {
 			if err := p.enter(t.pos); err != nil {
 				return nil, err
@@ -262,6 +265,52 @@ func (p *parser) primary() (node, error) {
 		}
 	}
 	return nil, compileErr(t.pos, "unexpected %s", describe(t))
+}
+
+// mapLiteral parses the entries of a map written out, after its {.
+func (p *parser) mapLiteral(t token) (node, error) {
+	if err := p.enter(t.pos); err != nil {
+		return nil, err
+	}
+	defer p.leave()
+	n := &mapNode{scriptExpr: scriptExpr{t.pos}}
+	for !p.isOp("}") {
+		k := p.next()
+		key := &literalNode{pos: k.pos}
+		switch k.kind {
+		case tokIdent:
+			key.v = Str(k.text)
+		case tokString:
+			key.v = Str(k.text)
+		case tokNumber:
+			key.v = Num(k.num)
+		default:
+			return nil, compileErr(k.pos, "expected a key (a name, a string or a number) but found %s", describe(k))
+		}
+		if !p.isOp(":") {
+			c := p.peek()
+			return nil, compileErr(c.pos, "expected : after the key but found %s", describe(c))
+		}
+		p.next()
+		v, err := p.cond()
+		if err != nil {
+			return nil, err
+		}
+		n.keys, n.vals = append(n.keys, key), append(n.vals, v)
+		if err := p.count(k.pos); err != nil {
+			return nil, err
+		}
+		if !p.isOp(",") {
+			break
+		}
+		p.next()
+	}
+	if !p.isOp("}") {
+		c := p.peek()
+		return nil, compileErr(c.pos, "expected , or } but found %s", describe(c))
+	}
+	p.next()
+	return n, p.count(t.pos)
 }
 
 func (p *parser) call(name token) (node, error) {

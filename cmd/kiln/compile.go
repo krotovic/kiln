@@ -59,11 +59,12 @@ type Result struct {
 }
 
 // DefaultClass is the class the entry exports as default: its name, how many arguments its constructor takes, its
-// public fields (Class.Fields), and why it doesn't satisfy each interface the job named that it doesn't satisfy.
+// public fields (Class.Fields) and methods (Class.Methods), and why it doesn't satisfy each interface the job named that it doesn't satisfy.
 type DefaultClass struct {
 	Name              string            `json:"name"`
 	ConstructorParams int               `json:"constructor_params"`
 	Fields            []language.Field  `json:"fields"`
+	Methods           []string          `json:"methods"`
 	Unsatisfied       map[string]string `json:"unsatisfied,omitempty"`
 }
 
@@ -137,7 +138,7 @@ func Compile(req Request) (*Response, error) {
 		}
 		res := Result{Entry: job.Entry, Module: script.Module(), Modules: script.Modules()}
 		if class, ok := script.DefaultClass(); ok {
-			res.DefaultClass = &DefaultClass{Name: class.Name(), ConstructorParams: class.ConstructorParams(), Fields: class.Fields()}
+			res.DefaultClass = &DefaultClass{Name: class.Name(), ConstructorParams: class.ConstructorParams(), Fields: class.Fields(), Methods: class.Methods()}
 			names := make([]string, 0, len(ifaces))
 			for name := range ifaces {
 				names = append(names, name)

@@ -62,6 +62,17 @@ const testHost: HostModule = {
     laterText: (call, _self, [s]) => later(call, (r) => r.resolve(s)),
     failLater: (call, _self, [code]) => later(call, (r) => r.reject(hostObject(testHost, "ProbeError", code))),
     "ProbeError.code": (_call, self) => (self as NativeObject).payload as string,
+    describe: (_call, _self, [entries, more]) =>
+      [...((entries as Map<string, Value> | null) ?? [])].map(([k, v]) => `${k}=${v}`).join(";") + `|${more}`,
+    remote: (_call, _self, [name]) => hostObject(testHost, "Remote", name),
+    "Remote.name": (_call, self) => (self as NativeObject).payload as string,
+    "Remote.call": (call, self, [method, ...args]) =>
+      later(call, (r) => {
+        if (method === "sum") r.resolve((args as number[]).reduce((a, b) => a + b, 0));
+        else if (method === "list") r.resolve(args);
+        else if (method === "fail") r.reject(hostObject(testHost, "ProbeError", (self as NativeObject).payload));
+        else r.resolve([method, ...args].join(" "));
+      }),
     probe: (_call, _self, [name]) => hostObject(testHost, "Probe", name),
     "Probe.name": (_call, self) => (self as NativeObject).payload as string,
     "Probe.twice": (_call, _self, [n]) => {
@@ -201,6 +212,13 @@ test("natives take and give objects, arrays and maps, and dropped host objects a
   const bell = hostObject(objects, "Tag", { name: "bell" });
   assert.equal(user.call("hold", bell), "bell");
   assert.equal(user.call("again", bell), true);
+  // the host sets a field of a native class, or empties it
+  const other = hostObject(objects, "Tag", { name: "other" });
+  user.set("held", other);
+  assert.equal(user.call("again", other), true);
+  assert.throws(() => user.set("held", "bell"), /User.held is a Tag, not a string/);
+  user.set("held", null);
+  assert.equal(user.call("again", bell), false);
   assert.equal(user.call("total", [1, 2.5], new Map<string, Value>([["a", false], ["b", true]])), "3.5 a+b true");
   for (let i = 0; i < 300; i++) user.call("see", hostObject(objects, "Tag", { name: `t${i}` }));
   assert.equal(user.get("last"), "t299");

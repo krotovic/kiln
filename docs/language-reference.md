@@ -127,7 +127,7 @@ nothing gave it one, as in Go:
   of a null object, fails with where it happened.
 - `m.get(k)` of a missing key gives the value type's zero value; `m.has(k)` tells whether it is there. An array index
   out of range, or not a whole number, fails.
-- There are no optional fields or parameters, no `T | null` and no `!`.
+- There are no optional fields, no `T | null` and no `!`.
 
 ### Expressions
 
@@ -144,6 +144,9 @@ clamp(1 + count * 0.25, 1, 2)                → 1.5 when count is 2
   `super.m(a)` (the base class's method).
 - **Members and elements:** `x.field`, `xs[i]`.
 - **Objects:** `new Bag("pack")`, `new Map<string, number>()`.
+- **Maps written out:** `{ color: "red", "two words": 2 }`, with names, strings or numbers as keys. It takes the type of
+  where it goes (`let m: Map<string, number> = {}`); elsewhere its first key and value give its types. Every entry has
+  the map's types, and a key is given once.
 - **`this`** in a class's code. Parentheses group.
 
 Operators, from loosest to tightest binding:
@@ -207,6 +210,11 @@ function grade(score: number): string {
 
 - Parameters need types. Returning a value needs a result type (without one the function returns nothing), and a
   function with one must return on every path.
+- **Optional parameters:** the last parameters may be optional (`function wait(seconds: number, then?: string)`). One a
+  call leaves out reads as its type's [zero value](#zero-values).
+- A host's functions may take a `primitive`: a number, a string or a bool, which the host gets in its text form. A
+  `Map<string, primitive>` takes a map written out with all three: `spawn("lantern", { color: "#f00", height: 2 })`.
+  Only definition files can name the type.
 - Functions may call each other and recurse, within the [budgets](#budgets).
 - There are no function values or closures yet.
 
@@ -275,6 +283,29 @@ export default class Shop implements Behaviour {
   comes after each `await` runs when the promise settles, under a fresh [budget](#budgets). A host that ignores a
   callback's promise ignores its error too, so such a method handles its own errors.
 - There is no `.then`, `Promise.all` or `Promise.race` yet: the language has no function values.
+
+### Calls to other scripts
+
+A host may give scripts objects that stand for other scripts, running in another instance or on another machine. Their
+class takes a type, the class or interface of the script they stand for, and their methods with a rest of arguments
+call that script's methods:
+
+```ts
+import { Script } from "game"        // export native class Script<T> { call(method: string, ...args: T): Promise<T, CallError> }
+import { Shop } from "script/shop"   // export interface Shop { buy(item: string, count?: number): number }
+
+async function buy(shop: Script<Shop>): Promise<void> {
+  const [left, err] = await shop.call("buy", "lantern", 2)   // left is a number: what Shop's buy returns
+}
+```
+
+- With a type, the method is named in quotes and must be a public one of that type; its arguments are checked as in a
+  direct call, and the promise gives its result.
+- Without one (`Script`), any name and arguments go, and the result comes in its [text form](#text-form-and-conversions).
+  An untyped object goes where one of any type is wanted (`const shop: Script<Shop> = self.script("shop")`); objects of
+  two different types don't go for each other. Whether the script has the method is then found out by the call.
+- Only numbers, strings, bools, the host's objects, and arrays and maps of them go to another script or come back.
+- An async method answers when it is called, not when it is done, so only one that returns `Promise<void>` can be called.
 
 ### Classes
 

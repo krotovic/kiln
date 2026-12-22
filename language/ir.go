@@ -122,6 +122,12 @@ type (
 		irBase
 		pos int
 	}
+	// irMap is a map written out.
+	irMap struct {
+		irBase
+		keys, vals []irExpr
+		pos        int
+	}
 	irArray struct {
 		irBase
 		items []irExpr

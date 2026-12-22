@@ -188,6 +188,9 @@ func canon(t *Type) string {
 	case tMap:
 		return "Map<" + canon(t.key) + ", " + canon(t.elem) + ">"
 	case tClass:
+		if t.of != nil {
+			return t.class.mod.id + ":" + t.class.name + "<" + canon(t.of) + ">"
+		}
 		return t.class.mod.id + ":" + t.class.name
 	case tIface:
 		return t.iface.mod.id + ":" + t.iface.name

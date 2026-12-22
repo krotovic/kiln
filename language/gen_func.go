@@ -493,15 +493,29 @@ func (fg *fgen) expr(e irExpr) {
 		}
 		fg.release(wasm.I32, o)
 	case *irNewMap:
-		flags := int32(0)
-		if e.t.key.kind == tString {
-			flags |= mapStrKeys
-		}
-		if e.t.elem.isRef() || e.t.elem.kind == tString {
-			flags |= mapRefVals
-		}
-		f.I32Const(flags).I32Const(fg.pos(e.pos))
+		f.I32Const(mapFlags(e.t)).I32Const(fg.pos(e.pos))
 		fg.call("map_new")
+	case *irMap:
+		add := "map_add_num"
+		if e.t.key.kind == tString {
+			add = "map_add_str"
+		}
+		m, v := fg.tmp(wasm.I32), fg.tmp(wt(e.t.elem))
+		f.I32Const(mapFlags(e.t)).I32Const(fg.pos(e.pos))
+		fg.call("map_new")
+		f.LocalSet(m)
+		for i, k := range e.keys {
+			fg.expr(e.vals[i])
+			f.LocalSet(v).LocalGet(m)
+			fg.expr(k)
+			f.I32Const(fg.pos(e.pos))
+			fg.call(add)
+			f.LocalGet(v)
+			store(f, e.t.elem, 0)
+		}
+		f.LocalGet(m)
+		fg.release(wasm.I32, m)
+		fg.release(wt(e.t.elem), v)
 	case *irArray:
 		a := fg.tmp(wasm.I32)
 		f.I32Const(arrayTag(e.t)).I32Const(int32(len(e.items))).I32Const(fg.pos(e.pos))
@@ -526,6 +540,17 @@ func (fg *fgen) expr(e irExpr) {
 	default:
 		f.Unreachable()
 	}
+}
+
+func mapFlags(t *Type) int32 {
+	flags := int32(0)
+	if t.key.kind == tString {
+		flags |= mapStrKeys
+	}
+	if t.elem.isRef() || t.elem.kind == tString {
+		flags |= mapRefVals
+	}
+	return flags
 }
 
 func arrayTag(t *Type) int32 {

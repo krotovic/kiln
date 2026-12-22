@@ -65,6 +65,8 @@ func TestCompileMatchesTheLibrary(t *testing.T) {
 		t.Errorf("default class = %+v", c)
 	} else if fields, _ := json.Marshal(c.Fields); string(fields) != `[{"name":"bells","type":"number","doc":"Bells it has.","default":3}]` {
 		t.Errorf("fields = %s", fields)
+	} else if strings.Join(c.Methods, ",") != "ring" {
+		t.Errorf("methods = %v", c.Methods)
 	}
 	if strings.Join(resp.Imports["script/main"], ",") != "bell,script/util" || len(resp.Imports["script/util"]) != 0 ||
 		resp.Imports["script/nothing"] == nil {

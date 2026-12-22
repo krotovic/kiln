@@ -63,6 +63,14 @@ type arrayNode struct {
 	items []node
 }
 
+// mapNode is a map written out, { key: value, "key": value, 1: value }: keys are names (their text), strings or
+// numbers.
+type mapNode struct {
+	scriptExpr
+	keys []*literalNode
+	vals []node
+}
+
 // awaitNode is await x; the checker takes it only as a statement's whole value.
 type awaitNode struct {
 	scriptExpr
@@ -154,9 +162,11 @@ type blockStmt struct {
 }
 
 type paramDecl struct {
-	pos  int
-	name string
-	typ  *typeExpr
+	pos      int
+	name     string
+	typ      *typeExpr
+	optional bool // name?: T, which a call may leave out
+	rest     bool // ...name: T, the arguments of another script's method (native generic classes only)
 }
 
 // funcDecl is a function, method or constructor. body is nil for a native one, or an interface's method.
@@ -193,7 +203,8 @@ type classDecl struct {
 	methods    []*funcDecl
 	ctor       *funcDecl
 	native     bool
-	isError    bool // error class
+	isError    bool   // error class
+	param      string // a native class's type parameter: class Remote<T>
 	doc        string
 }
 

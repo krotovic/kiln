@@ -112,6 +112,7 @@ fn later(
 fn test_host() -> HostModule {
     let objects = HostModule::new("test", "");
     let probes = objects.clone();
+    let (remotes, errors) = (objects.clone(), objects.clone());
     HostModule::new("test", fixtures().hosts["test"].as_str())
         .native("log", |call, _, args| {
             let line = args[0].as_str().unwrap_or_default().to_string();
@@ -126,6 +127,13 @@ fn test_host() -> HostModule {
             let v = args[0].clone();
             later(call, move |r, inst| r.resolve(inst, v))
         })
+        .native("describe", |_, _, args| {
+            let entries: Vec<String> = args[0]
+                .as_map()
+                .map(|m| m.iter().map(|(k, v)| format!("{k}={v}")).collect())
+                .unwrap_or_default();
+            Ok(Value::str(format!("{}|{}", entries.join(";"), args[1])))
+        })
         .native("laterText", |call, _, args| {
             let v = args[0].clone();
             later(call, move |r, inst| r.resolve(inst, v))
@@ -136,6 +144,28 @@ fn test_host() -> HostModule {
         })
         .native("ProbeError.code", |_, this, _| {
             Ok(Value::str(this.payload::<String>().ok_or("not a ProbeError")?.as_str()))
+        })
+        .native("remote", move |_, _, args| {
+            Ok(remotes.object("Remote", args[0].as_str().unwrap_or_default().to_string()))
+        })
+        .native("Remote.name", |_, this, _| {
+            Ok(Value::str(this.payload::<String>().ok_or("not a Remote")?.as_str()))
+        })
+        .native("Remote.call", move |call, this, args| {
+            let failure = errors.object("ProbeError", this.payload::<String>().ok_or("not a Remote")?.clone());
+            let args = args.to_vec();
+            later(call, move |r, inst| match args[0].as_str().unwrap_or_default() {
+                "sum" => {
+                    let n = args[1..].iter().filter_map(Value::as_number).sum::<f64>();
+                    r.resolve(inst, Value::num(n))
+                }
+                "list" => r.resolve(inst, Value::array(args[1..].to_vec())),
+                "fail" => r.reject(inst, failure),
+                _ => {
+                    let parts: Vec<String> = args.iter().map(ToString::to_string).collect();
+                    r.resolve(inst, Value::str(parts.join(" ")))
+                }
+            })
         })
         .native("probe", move |_, _, args| {
             Ok(probes.object("Probe", args[0].as_str().unwrap_or_default().to_string()))
@@ -402,7 +432,18 @@ fn natives_take_and_give_objects_arrays_and_maps_and_dropped_host_objects_are_re
         user.call("hold", std::slice::from_ref(&bell)).unwrap(),
         Value::str("bell")
     );
-    assert_eq!(user.call("again", &[bell]).unwrap(), Value::bool(true));
+    assert_eq!(
+        user.call("again", std::slice::from_ref(&bell)).unwrap(),
+        Value::bool(true)
+    );
+    // the host sets a field of a native class, or empties it
+    let other = maker.object("Tag", Tag { name: "other".into() });
+    user.set("held", other.clone()).unwrap();
+    assert_eq!(user.call("again", &[other]).unwrap(), Value::bool(true));
+    let err = user.set("held", Value::str("bell")).unwrap_err();
+    assert_eq!(err.to_string(), "User.held is a Tag, not a string");
+    user.set("held", Value::null()).unwrap();
+    assert_eq!(user.call("again", &[bell]).unwrap(), Value::bool(false));
     let names = Value::map([
         (Value::str("a"), Value::bool(false)),
         (Value::str("b"), Value::bool(true)),

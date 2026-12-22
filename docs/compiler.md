@@ -58,7 +58,8 @@ kiln compile < request.json > response.json
       "default_class": {
         "name": "Door",
         "constructor_params": 0,
-        "fields": [{ "name": "speed", "type": "number", "doc": "Metres per second.", "default": 2 }]
+        "fields": [{ "name": "speed", "type": "number", "doc": "Metres per second.", "default": 2 }],
+        "methods": ["onStart"]
       }
     },
     {
@@ -77,13 +78,14 @@ kiln compile < request.json > response.json
   entry and the scripts it imports, host modules aside), and the `default_class` the entry exports, if any: its name,
   how many arguments its constructor takes, its public `fields` (`Class.Fields()`: inherited ones first, each with its
   `name`, its `type` as the language writes it, `readonly` when it is, its `doc` comment, and its `default` when its
-  declaration gives it a constant number, string, bool or null), and, in `unsatisfied`, why it doesn't satisfy each
+  declaration gives it a constant number, string, bool or null), the names of its public `methods` (`Class.Methods()`:
+  inherited ones included, sorted), and, in `unsatisfied`, why it doesn't satisfy each
   interface of `satisfies` it doesn't; or the `diagnostics` (`{module, line, col, message}`) of a script that doesn't compile.
 
 ## Tests
 
 `cmd/kiln/compile_test.go`: a module the command compiles is byte for byte the one `CompileScript` makes against the
-host with its natives' code, and loads against it; the modules, the default class with its fields and the imports; diagnostics of a
+host with its natives' code, and loads against it; the modules, the default class with its fields and methods and the imports; diagnostics of a
 script that doesn't type-check, a refused module, a class that doesn't satisfy an interface and takes arguments, a
 missing script; requests refused (a host module that doesn't check or is given twice, an unknown host module or
 interface, an interface named without its host); host modules described (their interfaces as `Interfaces()` gives

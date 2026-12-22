@@ -1,6 +1,7 @@
 package language
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -78,10 +79,11 @@ const (
 	roleNone      role = iota
 	roleUnary          // - + ! before an operand
 	rolePrefix         // ++ -- before an operand
-	roleOptional       // the ? of an optional method: name?()
-	roleTypeOpen       // the < of Map<, Array< or Promise<
+	roleOptional       // the ? of an optional method or parameter: name?(), name?: T
+	roleTypeOpen       // the < of Map<, Array<, Promise< or a type's of the host
 	roleTypeClose      // its >
 	roleTernary        // the : of a conditional
+	roleRest           // the ... before the rest of the parameters
 )
 
 // classify works out each token's role in one pass.
@@ -108,7 +110,7 @@ func classify(toks []token) []role {
 				roles[i] = rolePrefix
 			}
 		case "?":
-			if i+1 < len(toks) && toks[i+1].kind == tokOp && toks[i+1].text == "(" {
+			if i+1 < len(toks) && toks[i+1].kind == tokOp && (toks[i+1].text == "(" || toks[i+1].text == ":") {
 				roles[i] = roleOptional
 			} else {
 				pending[depth]++
@@ -119,7 +121,7 @@ func classify(toks []token) []role {
 				roles[i] = roleTernary
 			}
 		case "<":
-			if prev != nil && prev.kind == tokIdent && (prev.text == "Map" || prev.text == "Array" || prev.text == "Promise") {
+			if typeArgs(toks, i) {
 				roles[i] = roleTypeOpen
 				typeOpen++
 			}
@@ -128,6 +130,8 @@ func classify(toks []token) []role {
 				roles[i] = roleTypeClose
 				typeOpen--
 			}
+		case "...":
+			roles[i] = roleRest
 		case "(", "[", "{":
 			depth++
 		case ")", "]", "}":
@@ -136,6 +140,22 @@ func classify(toks []token) []role {
 		}
 	}
 	return roles
+}
+
+// typeArgs reports whether the < at i opens a type's arguments: after Map, Array or Promise, or in Name<Type>, which
+// stands where a type does (after a : or a =, or a class's own name) and isn't a comparison.
+func typeArgs(toks []token, i int) bool {
+	is := func(i int, kind tokenKind, texts ...string) bool {
+		return i >= 0 && i < len(toks) && toks[i].kind == kind && (len(texts) == 0 || slices.Contains(texts, toks[i].text))
+	}
+	if !is(i-1, tokIdent) {
+		return false
+	}
+	if is(i-1, tokIdent, "Map", "Array", "Promise") {
+		return true
+	}
+	return is(i+1, tokIdent) && is(i+2, tokOp, ">") &&
+		(is(i-2, tokOp, ":", "<", ",") || is(i-2, tokIdent, "class") || is(i-4, tokIdent, "type"))
 }
 
 // endsOperand reports whether a token ends an operand, so an operator after it is binary or postfix.
@@ -170,7 +190,7 @@ func spaceBetween(toks []token, roles []role, a, b int) bool {
 		case roleUnary, rolePrefix:
 			// - -x must not become --x, nor ! ==, a longer operator
 			return c.kind == tokOp && strings.ContainsAny(c.text[:1], "+-=")
-		case roleOptional, roleTypeOpen:
+		case roleOptional, roleTypeOpen, roleRest:
 			return false
 		case roleTypeClose:
 			if c.kind == tokOp && (c.text == "(" || c.text == "[") {
