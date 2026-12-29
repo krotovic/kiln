@@ -88,6 +88,8 @@ func (w *wazeroHost) get(cfg wazero.RuntimeConfig) (wazero.Runtime, error) {
 		add(impRelease, func(in *Instance, stack []uint64) {
 			in.release(int32(stack[0]))
 		}, []api.ValueType{i32}, nil)
+		// a debug build's statements: this host doesn't switch them on
+		add(impStop, func(*Instance, []uint64) {}, []api.ValueType{i32, i32, i32}, nil)
 		if _, err := b.Instantiate(ctx); err != nil {
 			w.err = err
 			return
@@ -299,8 +301,14 @@ func (c *Class) Name() string { return c.meta().Name }
 // Satisfies says why the class doesn't satisfy i, or "" when it does, by the rules the checker has (satisfiesBy).
 func (c *Class) Satisfies(i *Interface) string {
 	cm := c.meta()
-	return satisfiesBy(i.info, func(name string) (member, bool) {
+	return satisfiesBy(i.info, func(name, want string) (member, bool) {
 		if m := cm.Methods[name]; m != nil {
+			for _, o := range cm.Overloads[name] {
+				if o.Canon == want || asyncForVoid(o.Canon, want) {
+					m = o
+					break
+				}
+			}
 			return member{method: true, private: m.Private, text: m.Sig, canon: m.Canon}, true
 		}
 		for _, f := range cm.Fields {
@@ -347,6 +355,56 @@ func (c *Class) Methods() []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// Params are the parameter types of each public method name, as the language writes them: one list for each
+// method of that name, in declaration order (several for an overloaded name).
+func (c *Class) Params() map[string][][]string {
+	cm := c.meta()
+	out := map[string][][]string{}
+	add := func(name string, m *methodMeta) {
+		if m.Private {
+			return
+		}
+		ps := []string{}
+		for _, p := range m.Params {
+			ps = append(ps, p.Name)
+		}
+		out[name] = append(out[name], ps)
+	}
+	for name, m := range cm.Methods {
+		if os := cm.Overloads[name]; len(os) > 0 {
+			for _, o := range os {
+				add(name, o)
+			}
+		} else {
+			add(name, m)
+		}
+	}
+	return out
+}
+
+// Signal is a signal a script declares: its class's name and module, the words written before signal (Tags), and
+// its fields.
+type Signal struct {
+	Name   string   `json:"name"`
+	Module string   `json:"module"`
+	Tags   []string `json:"tags,omitempty"`
+	Fields []Field  `json:"fields"`
+}
+
+// Signals are the signals of the script's modules, by module and then in declaration order.
+func (s *Script) Signals() []Signal {
+	out := []Signal{}
+	for i, cm := range s.meta.Classes {
+		if !cm.Signal {
+			continue
+		}
+		fs := (&Class{script: s, idx: i}).Fields()
+		out = append(out, Signal{Name: cm.Name, Module: cm.Module, Tags: cm.Tags, Fields: fs})
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].Module < out[b].Module })
 	return out
 }
 
@@ -764,15 +822,60 @@ func (in *Instance) callOn(this int32, class int, method string, args []Value) (
 	if m == nil || m.Private || m.Export == "" {
 		return Value{}, fmt.Errorf("%s has no method %s", cm.Name, method)
 	}
+	// Of several methods of the name, the first the arguments fit
+	for _, o := range cm.Overloads[method] {
+		if !o.Private && o.Export != "" && in.fitsAll(args, o.Params) {
+			m = o
+			break
+		}
+	}
 	if len(args) != len(m.Params) {
 		return Value{}, fmt.Errorf("%s.%s takes %s", cm.Name, method, plural(len(m.Params)))
 	}
 	for i, a := range args {
-		if !fitsMeta(a, m.Params[i]) {
+		if !in.fits(a, m.Params[i]) {
 			return Value{}, fmt.Errorf("%s.%s wants a %s, not a %s", cm.Name, method, m.Params[i].Name, a.Kind())
 		}
 	}
 	return in.invoke(m.Export, this, args, m.Params, m.Result)
+}
+
+func (in *Instance) fitsAll(args []Value, params []typeMeta) bool {
+	if len(args) != len(params) {
+		return false
+	}
+	for i, a := range args {
+		if !in.fits(a, params[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// fits is fitsMeta, with a record going only where its class (or any signal) is wanted.
+func (in *Instance) fits(v Value, t typeMeta) bool {
+	if r, ok := v.ref.(*Record); ok {
+		switch t.K {
+		case "g":
+			return true
+		case "c":
+			c := &in.script.meta.Classes[t.C]
+			return c.Signal && c.Module+":"+c.Name == r.Class
+		}
+		return false
+	}
+	return fitsMeta(v, t)
+}
+
+// signalClass is the index of the signal class of a record, or -1 when the script doesn't know it.
+func (in *Instance) signalClass(r *Record) int {
+	for i := range in.script.meta.Classes {
+		c := &in.script.meta.Classes[i]
+		if c.Signal && c.Module+":"+c.Name == r.Class {
+			return i
+		}
+	}
+	return -1
 }
 
 // FieldKind is the kind of the instance's public field name, when it is a number, a string or a bool, so a host
@@ -911,7 +1014,7 @@ func fitsMeta(v Value, t typeMeta) bool {
 		return v.kind == Array || v.kind == Null
 	case "m":
 		return v.kind == Map || v.kind == Null
-	case "c", "i":
+	case "c", "i", "g":
 		return v.kind == Object || v.kind == Null
 	case "v":
 		return true
@@ -924,7 +1027,7 @@ func isRefMeta(t *typeMeta) bool { return t.K != "n" && t.K != "b" }
 // toWasm turns a host value of type t into the script's representation, putting strings, arrays and maps into
 // its memory.
 func (in *Instance) toWasm(v Value, t typeMeta) (uint64, error) {
-	if !fitsMeta(v, t) {
+	if !in.fits(v, t) {
 		return 0, fmt.Errorf("a %s is no %s", v.Kind(), t.Name)
 	}
 	switch t.K {
@@ -998,6 +1101,8 @@ func (in *Instance) toWasm(v Value, t typeMeta) (uint64, error) {
 		return uint64(uint32(p)), nil
 	}
 	switch r := v.ref.(type) {
+	case *Record:
+		return in.recordToWasm(r)
 	case *promiseRef:
 		if r.res.in != in || r.res.handle == 0 {
 			return 0, errors.New("a promise of another instance, or one settled already")
@@ -1103,6 +1208,9 @@ func (in *Instance) fromWasm(raw uint64, t typeMeta) (Value, error) {
 	if cls < 0 || cls >= len(in.script.meta.Classes) {
 		return Value{}, errors.New("the script gave something that isn't an object")
 	}
+	if in.script.meta.Classes[cls].Signal {
+		return in.recordFromWasm(p, cls)
+	}
 	if in.script.meta.Classes[cls].Native {
 		obj := in.natObjs[int32(in.u32(p+16))]
 		if obj == nil {
@@ -1117,6 +1225,49 @@ func (in *Instance) fromWasm(raw uint64, t typeMeta) (Value, error) {
 	in.temp = append(in.temp, h)
 	in.live[h] = true
 	return Value{kind: Object, ref: &scriptRef{in: in, handle: h, class: cls}}, nil
+}
+
+// recordToWasm makes an object of a record's signal class, its fields set from the record's.
+func (in *Instance) recordToWasm(r *Record) (uint64, error) {
+	cls := in.signalClass(r)
+	if cls < 0 {
+		return 0, fmt.Errorf("the script has no signal %s", r.Class)
+	}
+	cm := &in.script.meta.Classes[cls]
+	raw := make([]uint64, len(cm.Fields))
+	for i, f := range cm.Fields {
+		v, ok := r.Get(f.Name)
+		if !ok {
+			return 0, fmt.Errorf("the signal %s has no %s", r.Name(), f.Name)
+		}
+		x, err := in.toWasm(v, f.Type)
+		if err != nil {
+			return 0, fmt.Errorf("%s of the signal %s: %w", f.Name, r.Name(), err)
+		}
+		raw[i] = x
+	}
+	p, err := in.helper(fmt.Sprintf("n%d", cls))
+	if err != nil {
+		return 0, err
+	}
+	for i, f := range cm.Fields {
+		in.writeSlot(uint32(p)+uint32(f.Offset), raw[i], f.Type)
+	}
+	return uint64(uint32(p)), nil
+}
+
+// recordFromWasm copies out an object of the signal class cls.
+func (in *Instance) recordFromWasm(p uint32, cls int) (Value, error) {
+	cm := &in.script.meta.Classes[cls]
+	r := &Record{Class: cm.Module + ":" + cm.Name, Fields: make([]RecordField, len(cm.Fields))}
+	for i, f := range cm.Fields {
+		v, err := in.fromWasm(in.readSlot(p+uint32(f.Offset), f.Type), f.Type)
+		if err != nil {
+			return Value{}, err
+		}
+		r.Fields[i] = RecordField{Name: f.Name, Value: v}
+	}
+	return RecordValue(r), nil
 }
 
 // release forgets the native object the collector dropped.

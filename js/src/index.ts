@@ -11,6 +11,7 @@ export {
   MAX_PENDING_PROMISES,
   ScriptError,
   ScriptObject,
+  SignalRecord,
   type Call,
   type HostModule,
   type LoadOptions,

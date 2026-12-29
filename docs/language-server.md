@@ -1,7 +1,8 @@
 # Language server
 
 `lsp` is a Language Server Protocol 3.17 server for the language, which a host embeds, or runs as `kiln lsp`, to give
-an editor diagnostics, hover, completion, signature help, definitions, references, renames and formatting. It runs the language's
+an editor diagnostics with quick fixes, hover, completion, signature help, definitions, references, renames, the
+meaning of every name (semantic tokens), names by their letters in every script, and formatting. It runs the language's
 [tooling](tooling.md) over the host's stored scripts with each session's open documents on top.
 
 ## Embedding
@@ -42,6 +43,7 @@ kiln lsp -host game=game.d.als -host ui=ui.d.als -scheme alo -language alo-scrip
   [`kiln compile`](compiler.md) takes them). One that doesn't check stops the command with its error.
 - `-scheme`, `-language` and `-name` are `Scheme`, `LanguageID` and `Name`; `-module` is a regular expression the whole
   of a script's ID must match (`ValidModule`; any non-empty ID without it).
+- `-everywhere` is `Everywhere`: the diagnostics of every stored script, not only of the open documents.
 - **Stored scripts** come from the host in the notification `<scheme>/scripts {scripts: {<ID>: <source>}}`, which
   replaces them whole and republishes the open documents' diagnostics. It may come before `initialize`; until it does
   there are none.
@@ -64,15 +66,24 @@ kiln lsp -host game=game.d.als -host ui=ui.d.als -scheme alo -language alo-scrip
 - **Documents** are named `<scheme>:/<module ID>`, for the IDs `ValidModule` takes; a host module's definition file
   is `<scheme>:/host/<name>`, read-only: the editor reads it with the custom request `<scheme>/source {uri}`
   (answering `{text, readOnly}`), and changing, formatting or renaming in it is refused. Each session's open documents
-  go over the stored scripts (full text sync, at most 64 open). Diagnostics carry the scheme as their source.
+  go over the stored scripts (full text sync, at most 64 open). Diagnostics carry the scheme as their source; warnings have
+  severity 2, and what could go has the tag 1 (unnecessary). `data.fixes` has the
+  quick fixes, each a `title` and an `edit`, for editors that list them with the problems. With `Everywhere` the stored scripts' are published too,
+  each time theirs change. All requests of a session share one analysis of every script, made again after a change.
 - **Methods:** `initialize`, `initialized`, `shutdown`, `exit`; `textDocument/didOpen`, `didChange`, `didClose`;
   `textDocument/publishDiagnostics` (`Debounce` after typing pauses, for every open document, so a change to one
   shows in the open scripts that import it, and again when the stored scripts' `Version` changes); `hover`
   (Markdown: the type or signature in a `LanguageID` code block, and the doc comment), `completion` (trigger
-  characters `.`, `"`, `/`), `definition`, `signatureHelp` (`(`, `,`), `documentSymbol`, `references` and `rename`
+  characters `.`, `"`, `/`; `insertText` is a snippet whose only mark is `$0`, indented relative to the line; what needs
+  an import says from where in `labelDetails.description` and brings it in `additionalTextEdits`), `codeAction` (the
+  quick fixes of the problems in the range, whole edits), `semanticTokens/full` (the legend is in the capabilities:
+  `defaultLibrary` marks the host's and the standard library's names, `static` a module's constants),
+  `documentHighlight`, `workspace/symbol` (names in every script, then in the host's modules, by their letters: `oU`
+  finds `onUpdate`; at most 200), `definition`, `signatureHelp` (`(`, `,`), `documentSymbol`, `references` and `rename`
   (across every stored script and open document; only names scripts declare, never the host's, to a valid name;
   `prepareRename` says where, and both refuse a member that overrides or implements another, as `RenameConflict`
-  says), and `formatting` (the whole document). Definitions, hover, references and the outline reach into the host
+  says), and `formatting` (the whole document, once its syntax
+  is right). Definitions, hover, references and the outline reach into the host
   modules' definition files too.
 
 ## Tests

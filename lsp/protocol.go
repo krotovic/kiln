@@ -110,9 +110,53 @@ type DidCloseParams struct {
 
 type Diagnostic struct {
 	Range    Range  `json:"range"`
-	Severity int    `json:"severity"` // 1 error
+	Severity int    `json:"severity"` // severityError or severityWarning
 	Source   string `json:"source"`
 	Message  string `json:"message"`
+	Tags     []int  `json:"tags,omitempty"` // tagUnnecessary
+	// Data has the quick fixes, for an editor that shows them with the problem and needs no codeAction then
+	Data *DiagnosticData `json:"data,omitempty"`
+}
+
+const (
+	severityError   = 1
+	severityWarning = 2
+	tagUnnecessary  = 1
+)
+
+type DiagnosticData struct {
+	Fixes []QuickFix `json:"fixes"`
+}
+
+type QuickFix struct {
+	Title string        `json:"title"`
+	Edit  WorkspaceEdit `json:"edit"`
+}
+
+// CodeAction is a quick fix.
+type CodeAction struct {
+	Title       string        `json:"title"`
+	Kind        string        `json:"kind"`
+	Diagnostics []Diagnostic  `json:"diagnostics"`
+	IsPreferred bool          `json:"isPreferred,omitempty"`
+	Edit        WorkspaceEdit `json:"edit"`
+}
+
+type DocumentHighlight struct {
+	Range Range `json:"range"`
+	Kind  int   `json:"kind"`
+}
+
+type SymbolInformation struct {
+	Name          string   `json:"name"`
+	Kind          int      `json:"kind"`
+	ContainerName string   `json:"containerName,omitempty"`
+	Location      Location `json:"location"`
+}
+
+// LabelDetails says beside a completion where it comes from.
+type LabelDetails struct {
+	Description string `json:"description,omitempty"`
 }
 
 type PublishDiagnosticsParams struct {
@@ -137,6 +181,11 @@ type CompletionItem struct {
 	Detail        string         `json:"detail,omitempty"`
 	Documentation *MarkupContent `json:"documentation,omitempty"`
 	SortText      string         `json:"sortText,omitempty"`
+	LabelDetails  *LabelDetails  `json:"labelDetails,omitempty"`
+	// InsertText is a snippet (InsertTextFormat 2): $0 is where the cursor goes, and indentation is the line's more
+	InsertText          string     `json:"insertText,omitempty"`
+	InsertTextFormat    int        `json:"insertTextFormat,omitempty"`
+	AdditionalTextEdits []TextEdit `json:"additionalTextEdits,omitempty"`
 }
 
 type CompletionList struct {

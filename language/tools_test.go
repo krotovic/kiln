@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -71,6 +72,19 @@ func where(src MapSource, l Location) string {
 	return fmt.Sprintf("%s:%d:%d", l.Module, line, col)
 }
 
+// applyEdits makes edits, which don't overlap, in a text; those at one place in their order.
+func applyEdits(text string, edits []Edit) string {
+	edits = append([]Edit(nil), edits...)
+	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
+	var b strings.Builder
+	at := 0
+	for _, e := range edits {
+		b.WriteString(text[at:e.Start] + e.Text)
+		at = e.End
+	}
+	return b.String() + text[at:]
+}
+
 func outline(syms []Symbol, indent string) []string {
 	var out []string
 	for _, s := range syms {
@@ -110,6 +124,21 @@ func runToolCase(t *testing.T, c *toolCase) {
 	ref, found := a.At(module, offset)
 	for section, want := range c.sections {
 		var got string
+		if title, ok := strings.CutPrefix(section, "fix: "); ok {
+			// The module once the fix with this title is made; none when nothing offers it
+			got = "none"
+			for _, d := range AnalyzeAll(src.List(), src, opts).Diagnostics {
+				for _, f := range d.Fixes {
+					if d.Module == module && f.Title == title && got == "none" {
+						got = strings.TrimRight(applyEdits(src[module], f.Edits), "\n")
+					}
+				}
+			}
+			if got != want {
+				t.Errorf("%s:\n%s\nwant:\n%s", section, got, want)
+			}
+			continue
+		}
 		switch section {
 		case "hover":
 			if found {
@@ -162,7 +191,7 @@ func runToolCase(t *testing.T, c *toolCase) {
 		case "diagnostics":
 			var lines []string
 			for _, d := range a.Diagnostics {
-				lines = append(lines, d.Error())
+				lines = append(lines, strings.TrimLeft(string(d.Severity)+" "+d.Error(), " "))
 			}
 			got = strings.Join(lines, "\n")
 			if got == "" {
@@ -219,6 +248,157 @@ func TestFormatCases(t *testing.T) {
 	}
 }
 
+// brokenSample is code of every kind, laid out as Format has it; TestBrokenCode breaks each line of it in turn.
+const brokenSample = `import { Probe, probe, log } from "test"
+
+// How far it reaches.
+const REACH = 2.5
+
+interface Shape {
+  size: number
+  area(scale: number): number
+}
+
+type Names = string[]
+
+export signal Rang(by: string)
+
+export class Box implements Shape {
+  size: number = 1
+  private names: Names = []
+  readonly kind: string = "box"
+
+  constructor(size: number) {
+    this.size = size
+  }
+
+  area(scale: number): number {
+    const side = this.size * scale
+    if (side > REACH) {
+      return side * side
+    } else if (side < 0) {
+      return 0
+    }
+    return side
+  }
+
+  add(name: string): void {
+    for (const n of this.names) {
+      if (n == name) {
+        return
+      }
+    }
+    this.names.push(name)
+  }
+}
+
+function total(boxes: Box[], scale: number): number {
+  let sum = 0
+  for (let i = 0; i < boxes.length; i++) {
+    sum += boxes[i].area(scale)
+  }
+  while (sum > 100) {
+    sum = sum / 2
+  }
+  return sum
+}
+
+export function main(): void {
+  const p: Probe = probe("a")
+  const boxes = [new Box(1), new Box(2)]
+  boxes[0].add(p.name)
+  log(str(total(boxes, 2)))
+}
+`
+
+// TestBrokenCode breaks every line of a script in the ways typing does. The tools must still find everything the
+// script declares on its other lines, know the names above and below, and complain only about the line itself.
+func TestBrokenCode(t *testing.T) {
+	const id = "script/main"
+	opts := ScriptOptions{Hosts: []*HostModule{probeHost}}
+	whole := Analyze(id, MapSource{id: brokenSample}, opts)
+	if len(whole.Diagnostics) > 0 {
+		t.Fatalf("the sample itself: %v", whole.Diagnostics)
+	}
+	lines := strings.Split(strings.TrimSuffix(brokenSample, "\n"), "\n")
+	type name struct {
+		symbol string
+		line   int
+	}
+	named := func(a *Analysis, src string) map[name]bool {
+		m, out := newModule(id, src), map[name]bool{}
+		var visit func([]Symbol)
+		visit = func(syms []Symbol) {
+			for _, s := range syms {
+				line, _ := m.lineCol(s.NameAt.Start)
+				out[name{string(s.Kind) + " " + s.Name, line - 1}] = true
+				visit(s.Children)
+			}
+		}
+		visit(a.Symbols(id))
+		return out
+	}
+	declared := named(whole, brokenSample)
+	deeper := func(l string) string {
+		if strings.HasSuffix(l, "{") {
+			return "  "
+		}
+		return ""
+	}
+	ways := []struct {
+		name  string
+		added int // lines
+		do    func(line, indent string) string
+	}{
+		{"half of it", 0, func(l, in string) string { return l[:len(in)+(len(l)-len(in))/2] }},
+		{"a member still to be named", 0, func(l, in string) string { return l + " x." }},
+		{"an open text", 0, func(l, in string) string { return l + " \"" }},
+		{"an open call after it", 1, func(l, in string) string { return l + "\n" + in + deeper(l) + "log(" }},
+		{"no braces", 0, func(l, in string) string { return strings.NewReplacer("{", "", "}", "").Replace(l) }},
+		{"a } too many after it", 1, func(l, in string) string { return l + "\n" + in + "}" }},
+		{"an unknown character", 0, func(l, in string) string { return l + " §" }},
+	}
+	for i, l := range lines {
+		if strings.TrimSpace(l) == "" || strings.HasPrefix(strings.TrimSpace(l), "//") {
+			continue
+		}
+		in := l[:len(l)-len(strings.TrimLeft(l, " "))]
+		for _, w := range ways {
+			n := w.do(l, in)
+			if n == l || n == "interfac" { // a declaration of nothing yet
+				continue
+			}
+			src := strings.Join(append(append(append([]string{}, lines[:i]...), n), lines[i+1:]...), "\n") + "\n"
+			a := Analyze(id, MapSource{id: src}, opts)
+			got := named(a, src)
+			for d := range declared {
+				at := d.line
+				if at > i {
+					at += w.added
+				}
+				if d.line != i && !got[name{d.symbol, at}] {
+					t.Errorf("line %d (%s) with %s: %s is lost", i+1, strings.TrimSpace(l), w.name, d.symbol)
+				}
+			}
+			if len(a.Refs(id)) < len(whole.Refs(id))*2/3 {
+				t.Errorf("line %d (%s) with %s: %d of %d names known", i+1, strings.TrimSpace(l), w.name, len(a.Refs(id)), len(whole.Refs(id)))
+			}
+			syntax := 0
+			for _, d := range a.Diagnostics {
+				if strings.Contains(d.Msg, "expected") || strings.Contains(d.Msg, "closing") || strings.Contains(d.Msg, "unterminated") {
+					syntax++
+				}
+				if strings.HasPrefix(d.Msg, "the checker failed") {
+					t.Errorf("line %d (%s) with %s: %v", i+1, strings.TrimSpace(l), w.name, d)
+				}
+			}
+			if syntax > 2 {
+				t.Errorf("line %d (%s) with %s: %v", i+1, strings.TrimSpace(l), w.name, a.Diagnostics)
+			}
+		}
+	}
+}
+
 func TestValidName(t *testing.T) {
 	for _, ok := range []string{"a", "speed", "_x", "Bell2"} {
 		if !ValidName(ok) {
@@ -247,7 +427,7 @@ func TestHostModulesAreDefinitionFiles(t *testing.T) {
 	for _, s := range a.Symbols("test") {
 		names = append(names, s.Name)
 	}
-	if strings.Join(names, ",") != "log,probe,Probe,Greeter,Hooks,ProbeError,later,laterText,failLater,describe,remote,Remote" {
+	if strings.Join(names, ",") != "log,probe,Probe,Greeter,Hooks,ProbeError,later,laterText,failLater,describe,remote,Remote,relay,told" {
 		t.Fatalf("outline = %v", names)
 	}
 	// Anything but declarations is refused

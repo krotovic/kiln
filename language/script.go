@@ -53,6 +53,8 @@ func (m MapSource) Load(id string) (string, error) {
 type ScriptOptions struct {
 	Hosts  []*HostModule
 	Limits ScriptLimits
+	// Debug makes a module a host can stop between statements (gen_debug.go), bigger and a bit slower
+	Debug bool
 }
 
 // Diagnostic is a problem in a script's source, at a 1-based line and column (in bytes) of a module.
@@ -61,6 +63,11 @@ type Diagnostic struct {
 	Line   int    `json:"line"`
 	Col    int    `json:"col"`
 	Msg    string `json:"message"`
+	// What the tools are told beside it (problems.go); compiling reports only errors, without these
+	Severity Severity `json:"severity,omitempty"`
+	Len      int      `json:"-"` // how many bytes it is about; 0 for the word there
+	Unused   bool     `json:"-"` // about something that could go, which editors fade
+	Fixes    []Fix    `json:"-"`
 }
 
 func (d Diagnostic) Error() string {
@@ -94,6 +101,8 @@ type moduleInfo struct {
 	aliases map[string]Location
 	// natives are the names of a host module's natives, as Natives keys them
 	natives []string
+	// broken says that it has syntax errors, so what it seems to lack may only be unread (tools only)
+	broken, declared bool
 }
 
 func newModule(id, src string) *moduleInfo {
@@ -121,7 +130,7 @@ func (m *moduleInfo) lineCol(pos int) (int, int) {
 // machine code is made only when it is first instantiated, so a host that only wants the module makes none.
 func CompileScript(entry string, src Source, opts ScriptOptions) (*Script, []Diagnostic) {
 	c := newChecker(opts)
-	c.loadAll(entry, src)
+	c.loadAll(src, entry)
 	if len(c.diags) > 0 {
 		return nil, c.diags
 	}
@@ -232,6 +241,9 @@ func (h *HostModule) Interface(name string) (*Interface, error) {
 	if sym == nil || sym.kind != symIface {
 		return nil, fmt.Errorf("%s exports no interface %s", h.Name, name)
 	}
+	if len(sym.iface.decl.params) > 0 {
+		return nil, fmt.Errorf("%s's interface %s is generic: it stands for no one interface", h.Name, name)
+	}
 	return &Interface{info: sym.iface}, nil
 }
 
@@ -312,7 +324,8 @@ func (h *HostModule) Interfaces() (map[string]InterfaceMeta, error) {
 	}
 	out := map[string]InterfaceMeta{}
 	for name, sym := range m.exports {
-		if sym.kind == symIface {
+		// a generic interface is one for each argument, which a host can't list
+		if sym.kind == symIface && len(sym.iface.decl.params) == 0 {
 			out[name] = (&Interface{info: sym.iface}).Meta()
 		}
 	}

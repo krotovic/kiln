@@ -59,6 +59,8 @@ type Options struct {
 	Scheme string
 	// LanguageID names the language in Markdown code blocks, as the editor registers it (default "kiln").
 	LanguageID string
+	// Everywhere publishes the diagnostics of every stored script, not only the open documents'.
+	Everywhere bool
 	// Name is the serverInfo name initialize answers (default "kiln-lsp").
 	Name string
 	// Upgrader upgrades HTTP requests to WebSockets in ServeHTTP (default: a websocket.Upgrader with its defaults,
@@ -140,7 +142,7 @@ func (s *Server) ServeStream(in io.Reader, out io.Writer) {
 
 // Serve serves one session on conn until it closes or the session ends, which closes it.
 func (s *Server) Serve(conn Conn) {
-	ss := &session{srv: s, conn: conn, docs: map[string]*document{}, done: make(chan struct{})}
+	ss := &session{srv: s, conn: conn, docs: map[string]*document{}, published: map[string]string{}, done: make(chan struct{})}
 	ss.run()
 }
 
@@ -160,8 +162,15 @@ type session struct {
 	grant       Grant // set by initialize
 	timer       *time.Timer
 	seenVersion uint64
-	closed      bool
-	done        chan struct{}
+	changes     uint64            // counts the changes to docs
+	published   map[string]string // what was last sent of the scripts that aren't open, with Everywhere
+
+	wholeMu      sync.Mutex // guards what follows: the last analysis of everything (all)
+	whole        *language.Analysis
+	wholeChanges uint64
+	wholeVersion uint64
+	closed       bool
+	done         chan struct{}
 }
 
 func (ss *session) run() {
@@ -259,7 +268,11 @@ func (ss *session) watch() {
 		}
 		ss.mu.Lock()
 		grant := ss.grant
-		changed := grant != nil && ss.srv.opts.Scripts.Version() != ss.seenVersion
+		version := ss.srv.opts.Scripts.Version()
+		changed := grant != nil && version != ss.seenVersion
+		if changed {
+			ss.seenVersion = version // or every look would put the publishing off again
+		}
 		ss.mu.Unlock()
 		if grant != nil {
 			if err := grant.Check(); err != nil {
@@ -348,6 +361,14 @@ func (ss *session) handle(msg *message) bool {
 		result, err = ss.prepareRename(msg.Params)
 	case "textDocument/rename":
 		result, err = ss.rename(msg.Params)
+	case "textDocument/codeAction":
+		result, err = ss.codeAction(msg.Params)
+	case "textDocument/semanticTokens/full":
+		result, err = ss.semanticTokens(msg.Params)
+	case "textDocument/documentHighlight":
+		result, err = ss.documentHighlight(msg.Params)
+	case "workspace/symbol":
+		result, err = ss.workspaceSymbol(msg.Params)
 	case "textDocument/formatting":
 		result, err = ss.formatting(msg.Params)
 	case ss.srv.opts.Scheme + "/source":
@@ -433,6 +454,11 @@ func (ss *session) initialize(msg *message) bool {
 			"referencesProvider":         true,
 			"renameProvider":             map[string]any{"prepareProvider": true},
 			"documentFormattingProvider": true,
+			"codeActionProvider":         map[string]any{"codeActionKinds": []string{"quickfix"}},
+			"documentHighlightProvider":  true,
+			"workspaceSymbolProvider":    true,
+			"semanticTokensProvider": map[string]any{"full": true,
+				"legend": map[string]any{"tokenTypes": tokenTypes, "tokenModifiers": tokenModifiers}},
 		},
 		"serverInfo": map[string]any{"name": ss.srv.opts.Name},
 	})
@@ -559,6 +585,8 @@ func (ss *session) didOpen(raw json.RawMessage) error {
 		return fmt.Errorf("at most %d documents may be open", maxDocuments)
 	}
 	ss.docs[id] = &document{text: p.TextDocument.Text, version: p.TextDocument.Version}
+	delete(ss.published, id)
+	ss.changes++
 	ss.mu.Unlock()
 	ss.schedule()
 	return nil
@@ -593,6 +621,7 @@ func (ss *session) didChange(raw json.RawMessage) error {
 			d.text = d.text[:start] + c.Text + d.text[end:]
 		}
 		d.version = p.TextDocument.Version
+		ss.changes++
 	}
 	ss.mu.Unlock()
 	if d == nil {
@@ -613,6 +642,7 @@ func (ss *session) didClose(raw json.RawMessage) error {
 	}
 	ss.mu.Lock()
 	delete(ss.docs, id)
+	ss.changes++
 	ss.mu.Unlock()
 	ss.notify("textDocument/publishDiagnostics", PublishDiagnosticsParams{URI: ss.uriOf(id), Diagnostics: []Diagnostic{}})
 	ss.schedule() // what imports it now reads the stored script
@@ -642,20 +672,57 @@ func (ss *session) publish() {
 		docs[id] = *d
 	}
 	ss.mu.Unlock()
+	found := map[string][]language.Diagnostic{}
+	for _, d := range ss.all().Diagnostics {
+		found[d.Module] = append(found[d.Module], d)
+	}
+	convert := func(id string, t *text) []Diagnostic {
+		out := []Diagnostic{}
+		for _, d := range found[id] {
+			out = append(out, ss.convertDiagnostic(t, d))
+		}
+		return out
+	}
 	for _, id := range sortedKeys(docs) {
 		d := docs[id]
-		a := language.Analyze(id, source{ss}, ss.options())
-		t := newText(d.text)
-		out := []Diagnostic{}
-		for _, diag := range a.Diagnostics {
-			if diag.Module != id {
-				continue
-			}
-			start, end := t.word(t.lineCol(diag.Line, diag.Col))
-			out = append(out, Diagnostic{Range: t.rangeOf(start, end), Severity: 1, Source: ss.srv.opts.Scheme, Message: diag.Msg})
-		}
 		version := d.version
-		ss.notify("textDocument/publishDiagnostics", PublishDiagnosticsParams{URI: ss.uriOf(id), Version: &version, Diagnostics: out})
+		ss.notify("textDocument/publishDiagnostics", PublishDiagnosticsParams{URI: ss.uriOf(id), Version: &version, Diagnostics: convert(id, newText(d.text))})
+	}
+	if !ss.srv.opts.Everywhere {
+		return
+	}
+	// The others: those whose diagnostics changed, and those that are gone
+	ids := map[string]bool{}
+	for _, id := range ss.srv.opts.Scripts.List() {
+		ids[id] = true
+	}
+	ss.mu.Lock()
+	for id := range ss.published {
+		ids[id] = true
+	}
+	ss.mu.Unlock()
+	for _, id := range sortedKeys(ids) {
+		if _, open := docs[id]; open {
+			continue
+		}
+		out := []Diagnostic{}
+		if len(found[id]) > 0 {
+			if src, err := ss.srv.opts.Scripts.Load(id); err == nil {
+				out = convert(id, newText(src))
+			}
+		}
+		data, _ := json.Marshal(out)
+		ss.mu.Lock()
+		same := ss.published[id] == string(data) || (len(out) == 0 && ss.published[id] == "")
+		if len(out) == 0 {
+			delete(ss.published, id)
+		} else {
+			ss.published[id] = string(data)
+		}
+		ss.mu.Unlock()
+		if !same {
+			ss.notify("textDocument/publishDiagnostics", PublishDiagnosticsParams{URI: ss.uriOf(id), Diagnostics: out})
+		}
 	}
 }
 
@@ -690,8 +757,7 @@ func (ss *session) refAt(raw json.RawMessage, p *TextDocumentPositionParams) (la
 	if err != nil {
 		return language.Ref{}, nil, false, err
 	}
-	a := language.Analyze(id, source{ss}, ss.options())
-	ref, ok := a.At(id, off)
+	ref, ok := ss.analysis(id).At(id, off)
 	return ref, t, ok, nil
 }
 
@@ -742,27 +808,6 @@ var completionKinds = map[language.RefKind]int{
 	language.RefModule: completionModule, language.RefBuiltin: completionProperty, language.RefKeyword: completionKeyword,
 }
 
-func (ss *session) completion(raw json.RawMessage) (any, error) {
-	var p TextDocumentPositionParams
-	id, _, off, err := ss.at(raw, &p)
-	if err != nil {
-		return nil, err
-	}
-	items := []CompletionItem{}
-	for i, c := range language.Complete(id, source{ss}, ss.options(), off) {
-		kind := completionKinds[c.Kind]
-		if c.Kind == language.RefBuiltin && strings.Contains(c.Detail, "(") {
-			kind = completionFunction
-		}
-		item := CompletionItem{Label: c.Label, Kind: kind, Detail: c.Detail, SortText: fmt.Sprintf("%04d", i)}
-		if c.Doc != "" {
-			item.Documentation = &MarkupContent{Kind: "markdown", Value: c.Doc}
-		}
-		items = append(items, item)
-	}
-	return CompletionList{Items: items}, nil
-}
-
 func (ss *session) signatureHelp(raw json.RawMessage) (any, error) {
 	var p TextDocumentPositionParams
 	id, _, off, err := ss.at(raw, &p)
@@ -804,7 +849,7 @@ func (ss *session) documentSymbol(raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := language.Analyze(id, source{ss}, ss.options())
+	a := ss.analysis(id)
 	var convert func(syms []language.Symbol) []DocumentSymbol
 	convert = func(syms []language.Symbol) []DocumentSymbol {
 		out := []DocumentSymbol{}
@@ -822,13 +867,11 @@ func (ss *session) documentSymbol(raw json.RawMessage) (any, error) {
 // documents, each checked with what it imports. conflict says why it can't be renamed on its own ("" if it can).
 func (ss *session) everywhere(def language.Location) (out []language.Ref, conflict string) {
 	seen := map[language.Location]bool{}
-	src := source{ss}
-	ids := src.List()
-	for _, h := range ss.srv.opts.Hosts {
-		ids = append(ids, h.Name) // the definition files name what they declare too
+	in := []*language.Analysis{ss.all()}
+	if ss.host(def.Module) != nil {
+		in = append(in, ss.analysis(def.Module)) // the definition file names what it declares too
 	}
-	for _, id := range ids {
-		a := language.Analyze(id, src, ss.options())
+	for _, a := range in {
 		if conflict == "" {
 			conflict = a.RenameConflict(def)
 		}
@@ -913,20 +956,11 @@ func (ss *session) rename(raw json.RawMessage) (any, error) {
 	if conflict != "" {
 		return nil, &rpcError{Code: codeRequestFailed, Message: "can't rename " + ref.Name + " on its own: " + conflict}
 	}
-	edit := WorkspaceEdit{Changes: map[string][]TextEdit{}}
-	texts := map[string]*text{}
-	for _, r := range refs {
-		t := texts[r.Module]
-		if t == nil {
-			if t, err = ss.textOf(r.Module); err != nil {
-				return nil, err
-			}
-			texts[r.Module] = t
-		}
-		uri := ss.uriOf(r.Module)
-		edit.Changes[uri] = append(edit.Changes[uri], TextEdit{Range: t.rangeOf(r.Start, r.End), NewText: p.NewName})
+	edits := make([]language.Edit, len(refs))
+	for i, r := range refs {
+		edits[i] = language.Edit{Location: r.Location, Text: p.NewName}
 	}
-	return edit, nil
+	return ss.workspaceEdit(edits)
 }
 
 func (ss *session) formatting(raw json.RawMessage) (any, error) {
@@ -944,6 +978,9 @@ func (ss *session) formatting(raw json.RawMessage) (any, error) {
 	t, err := ss.textOf(id)
 	if err != nil {
 		return nil, err
+	}
+	if err := language.Parses(t.src); err != nil {
+		return nil, &rpcError{Code: codeRequestFailed, Message: "can't format: " + err.Error()}
 	}
 	formatted, err := language.Format(t.src)
 	if err != nil {

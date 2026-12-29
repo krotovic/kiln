@@ -37,7 +37,8 @@ kiln compile < request.json > response.json
 - **`jobs`** compile a script each: `entry` against the host modules `hosts` names (all of them when it names none).
   A module in `refuse` (and not among the job's host modules) can't be imported, with its message as the reason.
   `satisfies` names host modules' interfaces (`host.Interface`) to check the default class against. A job naming a
-  host module or an interface there isn't refuses the request.
+  host module or an interface there isn't refuses the request. `debug` makes a module that a host can stop between
+  statements ([debugging](script-runtime.md#debugging)).
 
 ## The response
 
@@ -59,7 +60,8 @@ kiln compile < request.json > response.json
         "name": "Door",
         "constructor_params": 0,
         "fields": [{ "name": "speed", "type": "number", "doc": "Metres per second.", "default": 2 }],
-        "methods": ["onStart"]
+        "methods": ["onStart"],
+        "params": { "onStart": [["Context"]] }
       }
     },
     {
@@ -79,8 +81,10 @@ kiln compile < request.json > response.json
   how many arguments its constructor takes, its public `fields` (`Class.Fields()`: inherited ones first, each with its
   `name`, its `type` as the language writes it, `readonly` when it is, its `doc` comment, and its `default` when its
   declaration gives it a constant number, string, bool or null), the names of its public `methods` (`Class.Methods()`:
-  inherited ones included, sorted), and, in `unsatisfied`, why it doesn't satisfy each
-  interface of `satisfies` it doesn't; or the `diagnostics` (`{module, line, col, message}`) of a script that doesn't compile.
+  inherited ones included, sorted), each method's parameter types in `params` (`Class.Params()`: one list for each
+  method of the name, so several for an overloaded one), and, in `unsatisfied`, why it doesn't satisfy each
+  interface of `satisfies` it doesn't; the `signals` the script's modules declare (`Script.Signals()`: each one's
+  `name`, `module`, `tags` and `fields`); or the `diagnostics` (`{module, line, col, message}`) of a script that doesn't compile.
 
 ## Tests
 

@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 
 use super::{Error, ScriptError};
 
-pub(crate) const ABI_VERSION: i64 = 2;
+pub(crate) const ABI_VERSION: i64 = 4;
 pub(crate) const META_SECTION: &str = "alo.script";
 pub(crate) const SCRATCH: u32 = 16;
 pub(crate) const HEADER: u32 = 16;
@@ -62,7 +62,8 @@ pub(crate) struct HostMeta {
 }
 
 /// A type as the host sees it. K is n (number), s (string), b (bool), v (void), a (array of E), m (map of Key to
-/// E), c (an object of class C), i (an object of an interface), or p (a promise of E, which fails with Err).
+/// E), c (an object of class C), i (an object of an interface), g (a signal of any class: Signal), or p (a
+/// promise of E, which fails with Err).
 #[derive(Deserialize, Debug, Clone)]
 pub struct TypeMeta {
     pub(crate) k: String,
@@ -78,6 +79,18 @@ pub struct TypeMeta {
 }
 
 impl TypeMeta {
+    /// The type of an object, named so in messages.
+    pub(crate) fn object(name: &str) -> TypeMeta {
+        TypeMeta {
+            k: "c".into(),
+            e: None,
+            key: None,
+            c: 0,
+            err: None,
+            name: name.into(),
+        }
+    }
+
     pub(crate) fn is(&self, k: &str) -> bool {
         self.k == k
     }
@@ -108,8 +121,23 @@ pub(crate) struct ClassMeta {
     pub fields: Vec<FieldMeta>,
     #[serde(default, deserialize_with = "nullable")]
     pub methods: HashMap<String, MethodMeta>,
+    /// For a name the class has several methods of: all of them, in declaration order
+    #[serde(default, deserialize_with = "nullable")]
+    pub overloads: HashMap<String, Vec<MethodMeta>>,
     #[serde(default, deserialize_with = "nullable")]
     pub ctor: Vec<TypeMeta>,
+    /// A signal's class: hosts carry its objects as records
+    #[serde(default)]
+    pub signal: bool,
+    #[serde(default, deserialize_with = "nullable")]
+    pub tags: Vec<String>,
+}
+
+impl ClassMeta {
+    /// The class as records name it: "module:Name".
+    pub fn canon(&self) -> String {
+        format!("{}:{}", self.module, self.name)
+    }
 }
 
 #[derive(Deserialize, Debug)]

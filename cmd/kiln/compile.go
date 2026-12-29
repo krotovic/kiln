@@ -31,6 +31,8 @@ type Job struct {
 	Hosts     []string          `json:"hosts,omitempty"`
 	Refuse    map[string]string `json:"refuse,omitempty"`
 	Satisfies []string          `json:"satisfies,omitempty"`
+	// Debug makes a module whose host can stop it between statements (language.ScriptOptions)
+	Debug bool `json:"debug,omitempty"`
 }
 
 // Response has the imports asked for, by script (none for a script that doesn't parse), the host modules asked
@@ -51,21 +53,25 @@ type HostDescription struct {
 // Result is a compiled script: its WebAssembly module (base64 in JSON), the IDs of its modules (the entry and the
 // scripts it imports), and its default class; or the diagnostics of a script that doesn't compile.
 type Result struct {
-	Entry        string                `json:"entry"`
-	Module       []byte                `json:"module,omitempty"`
-	Modules      []string              `json:"modules,omitempty"`
+	Entry   string   `json:"entry"`
+	Module  []byte   `json:"module,omitempty"`
+	Modules []string `json:"modules,omitempty"`
+	// Signals are the signals the script's modules declare
+	Signals      []language.Signal     `json:"signals,omitempty"`
 	DefaultClass *DefaultClass         `json:"default_class,omitempty"`
 	Diagnostics  []language.Diagnostic `json:"diagnostics,omitempty"`
 }
 
 // DefaultClass is the class the entry exports as default: its name, how many arguments its constructor takes, its
-// public fields (Class.Fields) and methods (Class.Methods), and why it doesn't satisfy each interface the job named that it doesn't satisfy.
+// public fields (Class.Fields), methods (Class.Methods) and their parameters (Class.Params), and why it doesn't satisfy each interface the job named that it doesn't satisfy.
 type DefaultClass struct {
-	Name              string            `json:"name"`
-	ConstructorParams int               `json:"constructor_params"`
-	Fields            []language.Field  `json:"fields"`
-	Methods           []string          `json:"methods"`
-	Unsatisfied       map[string]string `json:"unsatisfied,omitempty"`
+	Name              string           `json:"name"`
+	ConstructorParams int              `json:"constructor_params"`
+	Fields            []language.Field `json:"fields"`
+	Methods           []string         `json:"methods"`
+	// Params are each method's parameter types, one list for each method of the name
+	Params      map[string][][]string `json:"params"`
+	Unsatisfied map[string]string     `json:"unsatisfied,omitempty"`
 }
 
 // Compile runs a request. Problems in a script are its result's diagnostics; an error is a request that can't be
@@ -111,7 +117,7 @@ func Compile(req Request) (*Response, error) {
 		resp.Hosts[name] = HostDescription{Interfaces: ifaces, Natives: natives}
 	}
 	for _, job := range req.Jobs {
-		opts := language.ScriptOptions{Hosts: all}
+		opts := language.ScriptOptions{Hosts: all, Debug: job.Debug}
 		if len(job.Hosts) > 0 {
 			opts.Hosts = nil
 			for _, name := range job.Hosts {
@@ -136,9 +142,9 @@ func Compile(req Request) (*Response, error) {
 			resp.Results = append(resp.Results, Result{Entry: job.Entry, Diagnostics: diags})
 			continue
 		}
-		res := Result{Entry: job.Entry, Module: script.Module(), Modules: script.Modules()}
+		res := Result{Entry: job.Entry, Module: script.Module(), Modules: script.Modules(), Signals: script.Signals()}
 		if class, ok := script.DefaultClass(); ok {
-			res.DefaultClass = &DefaultClass{Name: class.Name(), ConstructorParams: class.ConstructorParams(), Fields: class.Fields(), Methods: class.Methods()}
+			res.DefaultClass = &DefaultClass{Name: class.Name(), ConstructorParams: class.ConstructorParams(), Fields: class.Fields(), Methods: class.Methods(), Params: class.Params()}
 			names := make([]string, 0, len(ifaces))
 			for name := range ifaces {
 				names = append(names, name)

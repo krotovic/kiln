@@ -60,6 +60,8 @@ type Ref struct {
 	Def *Location
 	// Decl marks the occurrence that declares it
 	Decl bool
+	// ReadOnly says that nothing sets it again: a const, or a readonly field
+	ReadOnly bool
 	// Signature is what calling it takes, for functions, methods and classes
 	Signature *Signature
 }
@@ -83,6 +85,7 @@ type Analysis struct {
 	symbols map[string][]Symbol
 	classes []*classInfo // the scripts' classes and interfaces, for RenameConflict
 	ifaces  []*ifaceInfo
+	c       *checker // for Importable
 }
 
 // Refs are a module's name occurrences, by position.
@@ -123,16 +126,21 @@ func (a *Analysis) References(def Location) []Ref {
 }
 
 // Analyze loads entry and what it imports from src and checks it all, recording names, types and definitions.
-// Unlike CompileScript it goes on past errors: a module that doesn't parse is left out (what imports it sees its
-// names without types), and the others are checked as far as they go.
+// Unlike CompileScript it goes on past errors, syntax errors too: what can be read of a module is checked, with a hole
+// where something is missing, and it adds warnings and quick fixes to the errors.
 func Analyze(entry string, src Source, opts ScriptOptions) *Analysis {
-	return analyze(entry, src, opts, nil)
+	return analyze([]string{entry}, src, opts, nil)
 }
 
-func analyze(entry string, src Source, opts ScriptOptions, probe *probe) *Analysis {
+// AnalyzeAll checks several scripts at once, each module they share only once, as an editor does with all it has.
+func AnalyzeAll(entries []string, src Source, opts ScriptOptions) *Analysis {
+	return analyze(entries, src, opts, nil)
+}
+
+func analyze(entries []string, src Source, opts ScriptOptions, probe *probe) *Analysis {
 	c := newChecker(opts)
 	c.rec = &recorder{refs: map[string][]Ref{}, probe: probe}
-	if h := c.hosts[entry]; h != nil {
+	if h := c.hosts[entries[0]]; h != nil && len(entries) == 1 {
 		// A host module's definition file, read on its own: checked afresh so its names are recorded too
 		m := newModule(h.Name, h.Source)
 		m.host = h
@@ -145,12 +153,32 @@ func analyze(entry string, src Source, opts ScriptOptions, probe *probe) *Analys
 			c.order = append(c.order, m)
 		}
 	} else {
-		c.loadAll(entry, src)
+		c.loadAll(src, entries...)
 	}
 	for _, m := range c.order {
 		c.checkModuleSafely(m)
 	}
-	a := &Analysis{Diagnostics: c.diags, refs: map[string][]Ref{}, symbols: map[string][]Symbol{}}
+	if probe == nil {
+		c.finish()
+	}
+	order := map[string]int{}
+	for i, m := range c.order {
+		order[m.id] = i + 1
+	}
+	sort.SliceStable(c.diags, func(i, j int) bool {
+		a, b := &c.diags[i], &c.diags[j]
+		if a.Module != b.Module {
+			return order[a.Module] < order[b.Module]
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		if a.Col != b.Col {
+			return a.Col < b.Col
+		}
+		return a.Severity < b.Severity
+	})
+	a := &Analysis{c: c, Diagnostics: c.diags, refs: map[string][]Ref{}, symbols: map[string][]Symbol{}}
 	for _, m := range c.order {
 		a.Modules = append(a.Modules, m.id)
 		a.refs[m.id] = c.rec.sorted(m.id)
@@ -385,7 +413,7 @@ func fieldRef(owner string, f *fieldInfo, decl bool) Ref {
 		kind = "readonly field"
 	}
 	return Ref{Kind: RefField, Detail: fmt.Sprintf("(%s) %s.%s: %s", kind, owner, f.name, f.typ), Doc: fieldDoc(f),
-		Def: loc(f.mod, f.pos, f.name), Decl: decl}
+		Def: loc(f.mod, f.pos, f.name), Decl: decl, ReadOnly: f.readonly}
 }
 
 func methodRef(owner string, f *funcInfo, decl bool) Ref {
@@ -454,7 +482,7 @@ func localRef(l *local, name string, m *moduleInfo, decl bool) Ref {
 	case l.constant:
 		detail = "const " + name + ": " + l.typ.String()
 	}
-	return Ref{Kind: kind, Detail: detail, Def: loc(m, l.pos, name), Decl: decl}
+	return Ref{Kind: kind, Detail: detail, Def: loc(m, l.pos, name), Decl: decl, ReadOnly: l.constant}
 }
 
 func stdRef(name string, sig *stdSig) Ref {
@@ -503,6 +531,9 @@ func symbolsOf(m *moduleInfo) []Symbol {
 	at := func(pos, end int) Location { return Location{Module: m.id, Start: pos, End: end} }
 	for _, d := range m.ast.decls {
 		name, pos := d.name()
+		if name == noName {
+			continue
+		}
 		s := Symbol{Name: name, Range: at(d.start, d.end), NameAt: at(pos, pos+len(name))}
 		switch {
 		case d.class != nil:

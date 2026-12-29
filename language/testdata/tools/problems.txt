@@ -1,0 +1,332 @@
+Warnings, and the fixes offered for errors and warnings.
+
+=== unused variables
+-- script/main --
+function roll(): number { return 4 }
+export function main(): void {
+  const a = 1
+  const b = roll()
+  let c = 0
+  c = 2
+  const _d = 3
+  for (const e of [1]) {
+  }
+}
+-- diagnostics --
+warning script/main:3:9: a is never used
+warning script/main:4:9: b is never used
+warning script/main:5:7: c is set and never read
+warning script/main:8:14: e is never used
+-- fix: Remove a --
+function roll(): number { return 4 }
+export function main(): void {
+  const b = roll()
+  let c = 0
+  c = 2
+  const _d = 3
+  for (const e of [1]) {
+  }
+}
+-- fix: Remove b and keep the call --
+function roll(): number { return 4 }
+export function main(): void {
+  const a = 1
+  roll()
+  let c = 0
+  c = 2
+  const _d = 3
+  for (const e of [1]) {
+  }
+}
+
+=== unused parameters, but not those of a method others have too
+-- script/main --
+interface Shape { area(scale: number): number }
+class Box implements Shape {
+  area(scale: number): number { return 1 }
+  add(n: number): number { return 2 }
+  grow(by: number): number { return 3 }
+  empty(n: number): void {}
+}
+class Big extends Box {
+  grow(by: number): number { return by }
+}
+export function main(x: number): number { return 1 }
+-- diagnostics --
+warning script/main:4:7: the parameter n is never used
+warning script/main:11:22: the parameter x is never used
+
+=== unused imports
+-- script/util --
+export const A = 1
+export const B = 2
+export class C {}
+export default class D {}
+-- script/main --
+import D, { A, B as Bee, C } from "script/util"
+import { log } from "test"
+export function main(c: C): C { return c }
+-- diagnostics --
+warning script/main:1:8: D is imported and never used
+warning script/main:1:13: A is imported and never used
+warning script/main:1:21: Bee is imported and never used
+warning script/main:2:10: log is imported and never used
+-- fix: Remove A from the import --
+import D, { B as Bee, C } from "script/util"
+import { log } from "test"
+export function main(c: C): C { return c }
+-- fix: Remove D from the import --
+import { A, B as Bee, C } from "script/util"
+import { log } from "test"
+export function main(c: C): C { return c }
+-- fix: Remove the import --
+import D, { A, B as Bee, C } from "script/util"
+export function main(c: C): C { return c }
+-- fix: Remove all unused imports --
+import { C } from "script/util"
+export function main(c: C): C { return c }
+
+=== code that never runs
+-- script/main --
+export function main(): number {
+  while (true) {
+    break
+    log("a")
+  }
+  return 1
+  const x = 2
+  return x
+}
+-- diagnostics --
+script/main:4:5: unknown function log
+warning script/main:4:5: this never runs
+warning script/main:7:3: this never runs
+-- fix: Remove what never runs --
+export function main(): number {
+  while (true) {
+    break
+  }
+  return 1
+  const x = 2
+  return x
+}
+-- fix: Import log from "test" --
+import { log } from "test"
+
+export function main(): number {
+  while (true) {
+    break
+    log("a")
+  }
+  return 1
+  const x = 2
+  return x
+}
+
+=== no warnings of unused variables in what has syntax errors
+-- script/main --
+import { log } from "test"
+export function main(): void {
+  const a = 1
+  lo g(a
+}
+-- diagnostics --
+warning script/main:1:10: log is imported and never used
+script/main:4:6: expected ; or a new line but found "g"
+
+=== misspelled names
+-- script/main --
+class Box {
+  speed: number = 1
+  grow(): void { this.sped = mxa(1, this.speed) }
+}
+export function main(): void {
+  const lenght = 1
+  new Box().grwo()
+  log2(str(length))
+}
+-- fix: Change to speed --
+class Box {
+  speed: number = 1
+  grow(): void { this.speed = mxa(1, this.speed) }
+}
+export function main(): void {
+  const lenght = 1
+  new Box().grwo()
+  log2(str(length))
+}
+-- fix: Change to max --
+class Box {
+  speed: number = 1
+  grow(): void { this.sped = max(1, this.speed) }
+}
+export function main(): void {
+  const lenght = 1
+  new Box().grwo()
+  log2(str(length))
+}
+-- fix: Change to grow --
+class Box {
+  speed: number = 1
+  grow(): void { this.sped = mxa(1, this.speed) }
+}
+export function main(): void {
+  const lenght = 1
+  new Box().grow()
+  log2(str(length))
+}
+-- fix: Change to lenght --
+class Box {
+  speed: number = 1
+  grow(): void { this.sped = mxa(1, this.speed) }
+}
+export function main(): void {
+  const lenght = 1
+  new Box().grwo()
+  log2(str(lenght))
+}
+
+=== a member without its this, and a class without its new
+-- script/main --
+class Box {
+  speed: number = 1
+  twice(): number { return speed * 2 }
+}
+export function main(): number { return Box().twice() }
+-- fix: Write this.speed --
+class Box {
+  speed: number = 1
+  twice(): number { return this.speed * 2 }
+}
+export function main(): number { return Box().twice() }
+-- fix: Write new Box(…) --
+class Box {
+  speed: number = 1
+  twice(): number { return speed * 2 }
+}
+export function main(): number { return new Box().twice() }
+
+=== an import into the braces there are, not from a module that imports this one
+-- script/util --
+export const LIMIT = 3
+export const MORE = 4
+-- script/user --
+import { main } from "script/main"
+export const EXTRA = main()
+-- script/main --
+import { LIMIT } from "script/util"
+export function main(): number { return LIMIT + MORE + EXTRA }
+-- fix: Import MORE from "script/util" --
+import { LIMIT, MORE } from "script/util"
+export function main(): number { return LIMIT + MORE + EXTRA }
+-- fix: Import EXTRA from "script/user" --
+none
+
+=== the first import goes under the comment a script starts with
+-- script/main --
+// What this is.
+// It logs.
+
+// The entry.
+export function main(): void { log("a") }
+-- fix: Import log from "test" --
+// What this is.
+// It logs.
+
+import { log } from "test"
+
+// The entry.
+export function main(): void { log("a") }
+
+=== the missing methods of an interface
+-- script/util --
+export class Box {}
+export interface Shape {
+  area(scale: number): number
+  fit(box: Box): void
+  later(): Promise<string>
+  label?(): string
+}
+-- script/main --
+import { Shape } from "script/util"
+export class Round implements Shape {
+  radius: number = 1
+}
+-- fix: Write the missing methods of Shape --
+import { Shape, Box } from "script/util"
+export class Round implements Shape {
+  radius: number = 1
+
+  area(scale: number): number {
+    return 0
+  }
+
+  fit(box: Box): void {
+  }
+
+  async later(): Promise<string> {
+    return ""
+  }
+}
+
+=== a field that isn't there
+-- script/util --
+export class Box { size = 1 }
+-- script/main --
+import { Box } from "script/util"
+class Hero {
+  // How far.
+  bounds: number[] = [
+    1,
+  ]
+
+  walk(): void {
+    this.name = "a" + str(this.depth)
+    new Box().width = this.bounds[0]
+  }
+}
+-- fix: Add the field name to Hero --
+import { Box } from "script/util"
+class Hero {
+  // How far.
+  bounds: number[] = [
+    1,
+  ]
+  name: string = ""
+
+  walk(): void {
+    this.name = "a" + str(this.depth)
+    new Box().width = this.bounds[0]
+  }
+}
+-- fix: Add the field depth to Hero --
+import { Box } from "script/util"
+class Hero {
+  // How far.
+  bounds: number[] = [
+    1,
+  ]
+  depth: number = 0
+
+  walk(): void {
+    this.name = "a" + str(this.depth)
+    new Box().width = this.bounds[0]
+  }
+}
+
+=== what is missing at the end of a line
+-- script/main --
+export function main(): number {
+  const a = [1, 2
+  return max(a[0], a[1]
+}
+-- fix: Add ] --
+export function main(): number {
+  const a = [1, 2]
+  return max(a[0], a[1]
+}
+-- fix: Add ) --
+export function main(): number {
+  const a = [1, 2
+  return max(a[0], a[1])
+}

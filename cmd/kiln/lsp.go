@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/krotovic/kiln/language"
 	"github.com/krotovic/kiln/lsp"
@@ -36,6 +37,7 @@ func lspServer(args []string, stderr io.Writer) (*lsp.Server, error) {
 	languageID := fs.String("language", "kiln", "the language's name in Markdown code blocks, as the editor registers it")
 	name := fs.String("name", "kiln-lsp", "the server's name in initialize's answer")
 	module := fs.String("module", "", "a regular expression the whole of a script's ID must match (default: any ID but empty)")
+	everywhere := fs.Bool("everywhere", false, "publish the diagnostics of every stored script, not only the open documents'")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -80,6 +82,9 @@ func lspServer(args []string, stderr io.Writer) (*lsp.Server, error) {
 		Scheme:      *scheme,
 		LanguageID:  *languageID,
 		Name:        *name,
+		Everywhere:  *everywhere,
+		// The stored scripts come from a notification, so looking for changes costs nothing
+		Watch: 100 * time.Millisecond,
 		Notifications: map[string]func(json.RawMessage){
 			*scheme + "/scripts": func(raw json.RawMessage) {
 				var p ScriptsParams

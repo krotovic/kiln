@@ -62,7 +62,7 @@ _, err = inst.Call("onUpdate", ctx, language.Num(0.1))
   a constant (a number, a string, a bool or null), that `Default` as JSON, so an editor can show and set them. A
   script read from its module (`LoadScript`) has no doc comments or defaults there; [`kiln compile`](compiler.md)
   reports them for the default class.
-- **Interfaces for other runtimes.** `HostModule.Interfaces()` describes every interface a host module exports
+- **Interfaces for other runtimes.** `HostModule.Interfaces()` describes every interface a host module exports but generic ones
   (`Interface.Meta()`: its members in order, each method's or field's type as `Satisfies` compares it and as messages
   write it), as JSON for the runtimes without the checker: the Rust one checks a class against it by the same rules.
   `HostModule.DeclaredNatives()` lists the natives a definition file declares (`f`, `C.m`, `C.f`), the code a host
@@ -78,7 +78,13 @@ _, err = inst.Call("onUpdate", ctx, language.Num(0.1))
   `*language.ScriptError`, which matches `language.ErrEval`.
 - **Values across the boundary.** Numbers, strings and bools cross as themselves, arrays and maps as copies, and
   objects by reference: the host's native objects (`HostModule.Object`), which keep their identity in the script, and
-  the script's objects, which the host holds by handle. A script's object the host got (a result, a native's argument)
+  the script's objects, which the host holds by handle. Signals cross as copies: a `*language.Record` (`AsRecord`,
+  `RecordValue`) holds the class as `module:Name` and the fields by name, in order; one given to a script goes only
+  where its class, or `Signal`, is wanted, and becomes a new object of that script's class of the same name, so a
+  host can pass a signal from one script to another.
+- **Overloads.** `Call` and `CallOn` run, of the methods of a name, the first whose parameters the arguments fit.
+  `Class.Params()` gives each public method's parameter types, one list for each method of the name, and
+  `Script.Signals()` the signals the script declares (name, module, tags, fields), for hosts that route signals. A script's object the host got (a result, a native's argument)
   stays valid until its next call into the instance, unless it keeps it (`Instance.Keep`); `CallOn` calls one's
   methods.
 - **Promises natives make.** A native declared to return a `Promise<T>` or `Promise<T, E>` makes one with
@@ -122,7 +128,8 @@ inst.call("onUpdate", hostObject(ui, "Context", ctx), 0.1);
   against the host modules, as `LoadScript` does. `Script.new` and `Script.call` instantiate it.
 - `Instance` has the Go instance's methods: `call`, `callOn`, `hasMethod`, `hasMethodOn`, `fieldKind`, `set`, `get`,
   `keep`, `selfObject`. Values are `number`, `string`, `boolean`, `null`, arrays, `Map`s, `ScriptObject`s,
-  `NativeObject`s (`hostObject`) and `ScriptPromise`s.
+  `NativeObject`s (`hostObject`), `ScriptPromise`s and `SignalRecord`s (a signal: `className` as `module:Name`,
+  `fields`, `get(name)`), which cross as Go's records do; calls pick an overload as Go's do.
 - A native that returns a promise makes it with `call.newPromise()`, which gives the `ScriptPromise` to return and a
   `Resolver` (`resolve(v)`, `reject(nativeObject)`, `pending`), settled later from outside the script's calls (a
   network answer's callback, never the native itself), as in Go; `MAX_PENDING_PROMISES` is 64. A native that throws fails the script's call with `name: message`; errors are
@@ -160,13 +167,22 @@ inst.call("onUpdate", &[ctx, Value::num(0.1)])?;
   `get`, `keep`, `self_object`, and `call_function` on an instance of no object (`Script::instantiate`), which keeps
   the instance for the promises its functions wait on (`Script::call` makes one for one call). `data` and `data_mut`
   reach what the host gave it.
-- `Value` is opaque, like Go's: `Value::num`, `str`, `bool`, `null`, `array`, `map`, `literal`, and `as_number`,
-  `as_str`, `as_bool`, `as_array`, `as_map`, `payload::<T>()` (a host object's), `kind`. Host objects keep their
+- **Swapping a script while it runs.** `new.take_over(&mut old, made)` gives an instance of a newer script the values
+  of the running one's fields, private and readonly ones too, where name and type are the same, and returns the names
+  it took. Objects, arrays and maps are copied with all they hold (what fields share stays shared); a field is left out
+  when that holds a promise, or an object of a class that is gone or has other fields now. `made`, an instance of the
+  old script nothing was called on, tells which fields never changed: those start with what the new script gives them,
+  so a number changed in the source counts. What the old script awaited doesn't go on. `Instance::fields` lists an
+  object's fields with their types, and `script` gives the instance's script. Only the Rust runtime has these.
+- `Value` is opaque, like Go's: `Value::num`, `str`, `bool`, `null`, `array`, `map`, `literal`, `record` (a signal,
+  `kiln::Record`), and `as_number`, `as_str`, `as_bool`, `as_array`, `as_map`, `as_record`, `payload::<T>()` (a host
+  object's), `kind`. Records and overloads work as in Go; `Class::is_signal` and `tags` tell a signal's class. Host objects keep their
   identity (clones are the same object); script objects are held by handle, as in Go.
 - Natives are closures `Fn(&mut Call, &Value, &[Value]) -> NativeResult`, which may fail with any error: a
   `ScriptError` passes as it is, anything else fails the call as `member: error`. `call.new_promise()` gives the
   promise to return and a `Resolver`, settled later with `resolver.resolve(&mut inst, v)` or
   `reject(&mut inst, e)` between the instance's calls; at most `MAX_PENDING_PROMISES` (64) wait at a time.
+  `call.place()` says where the script makes the call, for what a host writes down of it, such as a log.
 - Errors are `kiln::Error`: `Script(ScriptError {module, line, col, msg})` for the script's, `Host(msg)` for the
   host's. What the host does for a script it does as Go does (`kiln::gofmt`): numbers in their shortest form (ties
   broken to even, as Go's `'f', -1` does), read as `strconv.ParseFloat` reads them, strings quoted as `%q` quotes
@@ -221,18 +237,48 @@ its hosts (`host.go` in Go, `js/src/script.ts` in the browser); a change to it i
 - **Imports** (module `alo`): `fail`, `native` (a native by number, with `this` and its arguments in the scratch slots
   and its result in slot 0), `fmt_num` (numbers that aren't whole or are past 2^53; the rest are written in the
   module), `parse_num`, `fmod` (`%` of fractions; whole numbers are worked out in the module) and `release`. Hosts put
-  strings into the module through the export `__str_new`. Every script imports the same functions, so one wazero
+  strings into the module through the export `__str_new`. `stop` is what a module made for debugging calls
+  ([debugging](#debugging)). Every script imports the same functions, so one wazero
   runtime serves them all.
 - **Exports:** `memory`, `__init` (the module's constants, computed when it is instantiated; `CompileScript` runs it
   once, so a constant that fails is a compile error), `__begin`, `__end`, `__gc`, the runtime's helpers for hosts
   (`__str_new`, `__arr_new`, `__map_new`, `__map_put`, the handles' `__handle_new`, `__handle_get`, `__handle_drop`,
   `__native_new`, `__native_get`, and in a script that makes promises `__promise_new`, `__promise_resolve_f`,
   `__promise_resolve_i` and `__promise_reject`), and for the script: `n<class>` (a new object), `c<class>` (its constructor),
-  `m<class>.<method>` and `f.<function>`.
+  `m<class>.<method>` (and `m<class>.<method>#<k>` for the k-th more method of an overloaded name) and `f.<function>`.
+  A signal's object is made by `n<class>` with its fields written in place, without its constructor.
 - **Metadata,** in the custom section `alo.script` (JSON): the runtime version, the limits, the modules, the messages
-  and positions, every class (its fields with their offsets, its methods with their exports and signatures), the
+  and positions, every class (its fields with their offsets, its methods with their exports and signatures, every
+  method of an overloaded name in `overloads`, and for a signal `signal` and its `tags`), the
   natives it calls, the host modules with a hash of their definition files, the entry's exported functions and
   classes.
+
+### Debugging
+
+`ScriptOptions.Debug` (`"debug": true` in a job of [`kiln compile`](compiler.md)) makes a module whose host can stop it
+between statements (`gen_debug.go`). Such a module has a global `$debug`, exported as `__debug`; while the host has it
+set, every statement, before it runs, writes `this` and all of its function's variables into static slots and calls the
+import `stop` with the function, the statement's position and how deep the call is. A call that begins says so too, with
+-1 minus its position. The host keeps a copy of the slots by depth, so the variables of the outer calls are those of
+their last statement, and it may stay in `stop` for as long as it likes: the step budget counts steps, not time. While
+`$debug` is 0 a statement costs one check of a global. A loop stops at its header before it begins and after each turn;
+the statements inside a `for` header don't stop by themselves.
+
+The custom section `alo.debug` (JSON) has the address of the slots and for every function its name, module and class,
+its variables in the order of their slots (name, type, and the lines and columns between which they are there) and the
+positions of its statements. A module compiled without `Debug` has neither the section nor any of the checks.
+
+Only the Rust runtime debugs; the others run such a module as any other. `load_script_debug` takes a `Debugger`:
+
+- `watching()` says whether to be told of statements; it is asked when a call from the host begins.
+- `statement(&mut Stand)` is called before each one, on the thread that called the script. The script goes on when it
+  returns; an error ends the call with that message, at the statement.
+- `Stand` has where the script stands (`place`, `spot`), the calls that led there (`calls`), the variables of each
+  (`variables`, `parts` for what is in one, `look` for a path such as `this.bag[0].name`), and the values of
+  expressions (`eval` with a `Watch`) and of messages with expressions in braces (`message` with a `Message`), both in
+  [Kiln's expressions](expressions.md) with such paths as names.
+- `DebugInfo::read` has the lines and names of a module without loading it: `stop_lines` lists the lines of a module where a statement starts, `check_watch` and `check_message` say
+  what can't be right about an expression at a line before anything runs.
 
 ### Tests
 
@@ -254,8 +300,9 @@ its hosts (`host.go` in Go, `js/src/script.ts` in the browser); a change to it i
   compiling to the same bytes; errors naming their module, line and column. Promises (`script_test.go`): frames waiting
   across many collections keeping their strings and loops' arrays; resolvers refusing a value of the wrong type, a
   rejection of a promise that can't fail and one with another class, settling once, and doing nothing after the
-  instance closed. `HostModule.Interfaces` describing interfaces as the other runtimes read them. `bench_test.go`
-  benchmarks a loop, method calls and strings.
+  instance closed. `HostModule.Interfaces` describing interfaces as the other runtimes read them. `debug_test.go`: a debug build's
+  functions, variables and statements, that it runs as any script, and that a broken script gives its errors.
+  `bench_test.go` benchmarks a loop, method calls and strings.
 - `wasm`: LEB128; a module written with the builder and the assembler (loops, labels, ifs with results,
   globals, loads and stores, the table, data, a custom section) validated and run by wazero, a host function calling
   back into the module; assembler errors (unknown locals, labels, instructions, functions and types, a function defined
@@ -277,5 +324,9 @@ its hosts (`host.go` in Go, `js/src/script.ts` in the browser); a change to it i
   checked against interfaces with what Go's `Satisfies` said of each (missing, private, field for method, other
   signatures, async for an optional void method, readonly and field types); resolvers refusing a value of the wrong
   type, a rejection of a promise that can't fail and one with another class, settling once, and another instance's
-  resolver; errors naming their module, line and column; an instance moved to another thread. `src/gofmt.rs` has
+  resolver; errors naming their module, line and column, and natives told where they are called; an instance moved to
+  another thread; every case once more as a debug build with every variable read at every statement; a debug build's
+  statements in order with their variables, the calls that led to one, what is in objects, arrays and maps, conditions
+  and messages with what is wrong about them, a call ended by the debugger, an async method before and after it waits,
+  and a script standing while another thread goes on; a newer script taking over the values of the running one. `src/gofmt.rs` has
   unit tests of its own (exact ties, Go's number syntax).

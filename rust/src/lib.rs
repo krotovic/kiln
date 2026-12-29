@@ -25,7 +25,8 @@ mod value;
 pub use held::Resolver;
 #[cfg(feature = "runtime")]
 pub use script::{
-    Call, Class, Error, HostModule, Instance, Interface, InterfaceMember, MAX_PENDING_PROMISES, NativeError,
-    NativeResult, Script, ScriptError, load_script,
+    Call, Class, DebugInfo, Debugger, Error, Frame, HostModule, Instance, Interface, InterfaceMember,
+    MAX_PENDING_PROMISES, Message, NativeError, NativeResult, Place, Script, ScriptError, Shape, Stand, Variable,
+    Watch, load_script, load_script_debug,
 };
-pub use value::{Kind, MapValue, NativeObject, Value};
+pub use value::{Kind, MapValue, NativeObject, Record, Value};

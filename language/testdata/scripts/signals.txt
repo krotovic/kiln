@@ -1,0 +1,186 @@
+Signals, generic interfaces and overloads. The test host's relay gives a signal back as hosts carry it (a new
+object of its class), and told writes one as its name and fields.
+
+=== a signal is a class of readonly fields, which hosts carry as data
+-- script/main --
+import { relay, told } from "test"
+export signal Hit(by: string, damage: number, sharp: bool)
+export function main(): string {
+  const h = new Hit("bee", 2, true)
+  return h.by + " " + str(h.damage) + ", " + told(relay(h))
+}
+-- want --
+"bee 2, Hit by=bee damage=2 sharp=true"
+
+=== words before signal are the host's, and a signal may carry arrays and maps
+-- script/main --
+import { relay, told } from "test"
+export server client signal Picked(items: string[], counts: Map<string, number>)
+export function main(): string {
+  const counts = new Map<string, number>()
+  counts.set("gem", 3)
+  return told(relay(new Picked(["gem"], counts)))
+}
+-- want --
+"Picked items=[array] counts=[map]"
+
+=== a signal's fields are readonly
+-- script/main --
+signal Hit(damage: number)
+export function main(): number {
+  const h = new Hit(1)
+  h.damage = 2
+  return h.damage
+}
+-- compile error --
+damage is readonly
+
+=== Signal takes any signal, and only signals
+-- script/main --
+import { told } from "test"
+class Thing {}
+export function main(): string { return told(new Thing()) }
+-- compile error --
+argument 1 of told is a Thing, not a Signal
+
+=== a signal extends nothing
+-- script/main --
+class Mine extends Signal {}
+export function main(): number { return 0 }
+-- compile error --
+a signal extends nothing
+
+=== no part of a signal can be left out
+-- script/main --
+signal Hit(damage?: number)
+export function main(): number { return 0 }
+-- compile error --
+every part of a signal is given
+
+=== a class implements a generic interface once for each argument, with a method for each
+-- script/main --
+interface Listener<T extends Signal> {
+  onSignal(signal: T): string
+}
+signal Opened(door: string)
+signal Counted(n: number)
+class Log implements Listener<Opened>, Listener<Counted> {
+  onSignal(signal: Opened): string { return "opened " + signal.door }
+  onSignal(signal: Counted): string { return "counted " + str(signal.n) }
+}
+export function main(): string {
+  const log = new Log()
+  const opened: Listener<Opened> = log
+  const counted: Listener<Counted> = log
+  return log.onSignal(new Opened("front")) + ", " + log.onSignal(new Counted(2)) + ", " +
+    opened.onSignal(new Opened("back")) + ", " + counted.onSignal(new Counted(3))
+}
+-- want --
+"opened front, counted 2, opened back, counted 3"
+
+=== a subclass overrides one overload, and keeps the others
+-- script/main --
+signal A(n: number)
+signal B(s: string)
+class Base {
+  on(a: A): string { return "base a" }
+  on(b: B): string { return "base b" }
+}
+class Sub extends Base {
+  on(b: B): string { return "sub b" }
+}
+export function main(): string {
+  const x: Base = new Sub()
+  return x.on(new A(1)) + ", " + x.on(new B("y"))
+}
+-- want --
+"base a, sub b"
+
+=== overloads may differ in their number of parameters
+-- script/main --
+class Pen {
+  write(text: string): string { return text }
+  write(text: string, times: number): string { return text + str(times) }
+}
+export function main(): string {
+  const p = new Pen()
+  return p.write("a") + p.write("b", 3)
+}
+-- want --
+"ab3"
+
+=== a call that fits two overloads is refused
+-- script/main --
+signal A(n: number)
+signal B(s: string)
+class C {
+  on(a: A): void {}
+  on(b: B): void {}
+}
+export function main(): number {
+  new C().on(null)
+  return 0
+}
+-- compile error --
+the call fits more than one method on of C
+
+=== a call that fits no overload
+-- script/main --
+class C {
+  on(n: number): void {}
+  on(s: string): void {}
+}
+export function main(): number {
+  new C().on(true)
+  return 0
+}
+-- compile error --
+no method on of C takes (bool)
+
+=== two methods of one name take other parameters
+-- script/main --
+class C {
+  on(n: number): void {}
+  on(m: number): string { return "" }
+}
+export function main(): number { return 0 }
+-- compile error --
+C already has a method on(n: number): void
+
+=== a generic interface's argument must be what it extends
+-- script/main --
+interface Listener<T extends Signal> {
+  onSignal(signal: T): void
+}
+class C implements Listener<number> {
+  onSignal(signal: number): void {}
+}
+export function main(): number { return 0 }
+-- compile error --
+T of Listener is a Signal, and number is not one
+
+=== a generic interface takes its types
+-- script/main --
+interface Box<T> {
+  get(): T
+}
+class C implements Box {
+  get(): number { return 1 }
+}
+export function main(): number { return 0 }
+-- compile error --
+Box takes 1 type: Box<T>
+
+=== a class that lacks one of the overloads an interface wants
+-- script/main --
+interface Listener<T extends Signal> {
+  onSignal(signal: T): void
+}
+signal A(n: number)
+signal B(s: string)
+class C implements Listener<A>, Listener<B> {
+  onSignal(signal: A): void {}
+}
+export function main(): number { return 0 }
+-- compile error --
+C doesn't implement Listener<B>: onSignal is (signal: A): void, not (signal: B): void

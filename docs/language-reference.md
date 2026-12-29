@@ -335,6 +335,11 @@ b.describe()                      // "a bird: Tweety has 2 legs"
 - **Inheritance:** a class `extends` one class. Methods are virtual: `b.describe()` runs `Bird`'s. An override keeps
   its base's signature, and private methods can't be overridden.
 - **`implements I, J`** checks the class against interfaces where it is declared.
+- **Overloads:** a class may have several methods of one name that take different parameter types
+  (`on(a: Opened)`, `on(c: Counted)`, `write(text: string, times: number)`). A call runs the one its arguments fit, as
+  they are typed; a call that fits none, or more than one (`on(null)`), is refused. A subclass overrides one of them by
+  its parameters, which must be the same as the base's, and keeps the others. Two methods of a name that take the same
+  parameters are refused, whatever they return.
 
 ### Interfaces
 
@@ -352,6 +357,35 @@ interface Named extends Other {
 - An interface may extend others; it has their members too.
 - An **optional method** (`hello?()`) may be left out. Code can't call one through the interface; only the host does,
   after checking it is there.
+- **Generic interfaces** take types: `interface Listener<T extends Signal> { onSignal(signal: T): void }`. Each use
+  names its types (`Listener<Opened>`), and is an interface of its own with them in place of the parameters; a type
+  must be one of what its parameter extends (anything, without `extends`). A class implements one for several types
+  with an overload for each:
+
+```ts
+class Log implements Listener<Opened>, Listener<Counted> {
+  onSignal(signal: Opened): void { … }
+  onSignal(signal: Counted): void { … }
+}
+```
+
+### Signals
+
+```ts
+export signal Opened(door: string, by: string)
+export server client signal Picked(items: string[], counts: Map<string, number>)
+const s = new Opened("front", "hero")
+s.door                            // "front"
+```
+
+- A **signal** is a class of data: each parameter is a readonly field, set by its constructor, which takes them all,
+  in order (none is optional, none is a rest). It has no other members, extends nothing and no class extends it.
+- The names before `signal` are its **tags**, words for the host (a game may read `server` and `client` as where it is
+  sent); the language gives them no meaning. `signal` is a word only there: a name `signal` stays a name.
+- **`Signal`** is the type of any signal: every signal goes where one is wanted, and nothing else does. Code can't make
+  one (`new Signal()`).
+- Hosts carry signals between scripts as their data: a signal a host gets from one script is its class's name and its
+  fields' values, and one it gives a script is made anew, of that script's class of the same name and module.
 
 ### Modules
 

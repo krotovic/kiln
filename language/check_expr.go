@@ -2,6 +2,7 @@ package language
 
 import (
 	"fmt"
+	"strings"
 )
 
 var sprintf = fmt.Sprintf
@@ -12,6 +13,10 @@ type local struct {
 	constant bool
 	param    bool
 	pos      int // where it is declared
+	// For unusedLocals: whether it is read, and set after its declaration, which is let, at at
+	used, set bool
+	let       *letStmt
+	at        span
 }
 
 // funcCtx checks the code of one function, method, constructor, field value or module constant.
@@ -23,11 +28,22 @@ type funcCtx struct {
 	scopes []map[string]*local
 	// slots are the types of the function's variables, parameters first: every variable gets its own slot
 	slots  []*Type
+	vars   []localVar // the same variables' names and where they are, by slot
 	loops  int
 	ctor   bool // in a constructor, where its class's readonly fields may be set
 	inInit bool // in a field's value
 	// header is set while a for loop's header is checked, where nothing may await
 	header bool
+	// at is the statement being checked, and declared every variable so far, for unusedLocals
+	at       span
+	declared []namedLocal
+	// lacking is the last field that was found missing, for a tool to add
+	lacking *lackingField
+}
+
+type namedLocal struct {
+	name string
+	l    *local
 }
 
 func (c *checker) newFuncCtx(m *moduleInfo, class *classInfo, fn *funcInfo) *funcCtx {
@@ -39,7 +55,18 @@ func (fc *funcCtx) errorf(pos int, format string, args ...any) {
 }
 
 func (fc *funcCtx) push() { fc.scopes = append(fc.scopes, map[string]*local{}) }
-func (fc *funcCtx) pop()  { fc.scopes = fc.scopes[:len(fc.scopes)-1] }
+
+// pop leaves a scope, which ends at the byte offset end.
+func (fc *funcCtx) pop(end int) {
+	last := len(fc.scopes) - 1
+	for _, l := range fc.scopes[last] {
+		fc.vars[l.slot].to = end
+	}
+	fc.scopes = fc.scopes[:last]
+}
+
+// from moves where a variable starts to be there to after the statement at pos.
+func (fc *funcCtx) from(slot, pos int) { fc.vars[slot].from = pos }
 
 func (fc *funcCtx) declare(name string, t *Type, constant bool, pos int) *local {
 	return fc.declareAs(name, t, constant, false, pos)
@@ -52,11 +79,20 @@ func (fc *funcCtx) declareParam(name string, t *Type, pos int) {
 
 func (fc *funcCtx) declareAs(name string, t *Type, constant, param bool, pos int) *local {
 	scope := fc.scopes[len(fc.scopes)-1]
-	if _, dup := scope[name]; dup {
+	if _, dup := scope[name]; dup && name != noName {
 		fc.errorf(pos, "%s is already declared here", name)
 	}
 	l := &local{slot: len(fc.slots), typ: t, constant: constant, param: param, pos: pos}
 	fc.slots = append(fc.slots, t)
+	fc.vars = append(fc.vars, localVar{from: pos})
+	if name == noName {
+		return l
+	}
+	fc.vars[l.slot].name = name
+	if param {
+		fc.from(l.slot, -1)
+	}
+	fc.declared = append(fc.declared, namedLocal{name, l})
 	scope[name] = l
 	fc.record(pos, name, localRef(l, name, fc.m, true))
 	return l
@@ -101,6 +137,8 @@ func literal(v Value) irExpr {
 // expects, which gives empty arrays and null their types.
 func (fc *funcCtx) expr(n node, want *Type) (irExpr, *Type) {
 	switch n := n.(type) {
+	case *badNode:
+		return bad, typInvalid
 	case *literalNode:
 		e := literal(n.v)
 		return e, e.typeOf()
@@ -224,6 +262,7 @@ func (fc *funcCtx) name(n *nameNode) (irExpr, *Type) {
 		return bad, typInvalid
 	}
 	if l := fc.lookup(n.name); l != nil {
+		l.used = true
 		fc.record(n.pos, n.name, localRef(l, n.name, fc.m, false))
 		return &irLocal{irBase{l.typ}, l.slot}, l.typ
 	}
@@ -234,7 +273,7 @@ func (fc *funcCtx) name(n *nameNode) (irExpr, *Type) {
 	case sym == nil && stdSigs[n.name] != nil:
 		fc.errorf(n.pos, "%s is a function: call it", n.name)
 	case sym == nil:
-		fc.errorf(n.pos, "unknown name %s", n.name)
+		fc.unknownValue(n.pos, n.name, "unknown name", false)
 	case sym.kind == symConst:
 		k := sym.konst
 		if k.typ == nil {
@@ -294,7 +333,8 @@ func (fc *funcCtx) binaryOp(op string, l, r irExpr, lt, rt *Type, pos int) (irEx
 // optional parameter left out gets its type's zero value.
 func (fc *funcCtx) args(pos int, what string, fn *funcInfo, args []node) []irExpr {
 	params := fn.params
-	if least := len(params) - fn.omit; len(args) < least || len(args) > len(params) {
+	unread := fn.decl != nil && fn.decl.unread
+	if least := len(params) - fn.omit; !unread && (len(args) < least || len(args) > len(params)) {
 		want := plural(len(params))
 		if fn.omit > 0 {
 			want = fmt.Sprintf("%d to %s", least, plural(len(params)))
@@ -348,9 +388,10 @@ func (fc *funcCtx) call(n *callNode) (irExpr, *Type) {
 		}
 		return bad, typInvalid
 	}
-	if fc.lookup(n.name) != nil {
+	if l := fc.lookup(n.name); l != nil {
+		l.used = true
 		fc.errorf(pos, "%s is a variable, not a function", n.name)
-		return bad, typInvalid
+		return fc.rest(n.args)
 	}
 	sym := fc.m.symbols[n.name]
 	if sym != nil && sym.kind == symInvalid {
@@ -364,16 +405,17 @@ func (fc *funcCtx) call(n *callNode) (irExpr, *Type) {
 			fc.record(pos, n.name, stdRef(n.name, sig))
 			return fc.callStd(n, sig)
 		}
-		fc.errorf(pos, "unknown function %s", n.name)
-		return bad, typInvalid
+		fc.unknownValue(pos, n.name, "unknown function", true)
+		return fc.rest(n.args)
 	}
 	if sym.kind != symFunc {
 		if sym.kind == symClass {
-			fc.errorf(pos, "make a %s with new %s(…)", n.name, n.name)
+			i := fc.c.report(fc.m, pos, 0, SeverityError, sprintf("make a %s with new %s(…)", n.name, n.name))
+			fc.c.fix(i, Fix{Title: "Write new " + n.name + "(…)", Edits: []Edit{fc.m.edit(pos, pos, "new ")}})
 		} else {
 			fc.errorf(pos, "%s is not a function", n.name)
 		}
-		return bad, typInvalid
+		return fc.rest(n.args)
 	}
 	fn := sym.fn
 	if fn.result == nil {
@@ -391,6 +433,9 @@ func (fc *funcCtx) member(n *memberNode) (irExpr, *Type) {
 		fc.c.rec.probe.members(fc, xt)
 		return bad, typInvalid
 	}
+	if n.name == "" {
+		return bad, typInvalid // still to be written
+	}
 	switch xt.kind {
 	case tInvalid:
 		return bad, xt
@@ -400,7 +445,7 @@ func (fc *funcCtx) member(n *memberNode) (irExpr, *Type) {
 			if builtinMethods[xt.kind][n.name] != nil {
 				fc.errorf(pos, "%s is a method: call it", n.name)
 			} else {
-				fc.errorf(pos, "a %s has no field %s", xt, n.name)
+				fc.lacks(pos, n.name, xt, false, "a %s has no field %s", xt, n.name)
 			}
 			return bad, typInvalid
 		}
@@ -413,7 +458,7 @@ func (fc *funcCtx) member(n *memberNode) (irExpr, *Type) {
 			if ci.methods[n.name] != nil {
 				fc.errorf(pos, "%s is a method: call it", n.name)
 			} else {
-				fc.errorf(pos, "%s has no field %s", ci.name, n.name)
+				fc.lacks(pos, n.name, xt, false, "%s has no field %s", ci.name, n.name)
 			}
 			return bad, typInvalid
 		}
@@ -428,7 +473,7 @@ func (fc *funcCtx) member(n *memberNode) (irExpr, *Type) {
 			if xt.iface.methods[n.name] != nil {
 				fc.errorf(pos, "%s is a method: call it", n.name)
 			} else {
-				fc.errorf(pos, "%s has no field %s", xt.iface.name, n.name)
+				fc.lacks(pos, n.name, xt, false, "%s has no field %s", xt.iface.name, n.name)
 			}
 			return bad, typInvalid
 		}
@@ -462,8 +507,11 @@ func (fc *funcCtx) methodCall(n *methodCallNode) (irExpr, *Type) {
 	case tClass:
 		fn = xt.class.methods[n.name]
 		if fn == nil {
-			fc.errorf(pos, "%s has no method %s", xt.class.name, n.name)
-			return bad, typInvalid
+			fc.lacks(pos, n.name, xt, true, "%s has no method %s", xt.class.name, n.name)
+			return fc.rest(n.args)
+		}
+		if fns := xt.class.overloads[n.name]; len(fns) > 1 {
+			return fc.overloadCall(n, x, xt, fns)
 		}
 		if !fc.canSee(fn.owner, fn.private) {
 			fc.errorf(pos, "%s is private to %s", n.name, fn.owner.name)
@@ -475,8 +523,8 @@ func (fc *funcCtx) methodCall(n *methodCallNode) (irExpr, *Type) {
 	case tIface:
 		fn = xt.iface.methods[n.name]
 		if fn == nil {
-			fc.errorf(pos, "%s has no method %s", xt.iface.name, n.name)
-			return bad, typInvalid
+			fc.lacks(pos, n.name, xt, true, "%s has no method %s", xt.iface.name, n.name)
+			return fc.rest(n.args)
 		}
 		if fn.optional {
 			fc.errorf(pos, "%s is optional, so only the host calls it", n.name)
@@ -484,27 +532,85 @@ func (fc *funcCtx) methodCall(n *methodCallNode) (irExpr, *Type) {
 		owner = xt.iface.name
 	default:
 		fc.errorf(pos, "a %s has no methods", xt)
-		return bad, typInvalid
+		return fc.rest(n.args)
 	}
 	fc.record(pos, n.name, methodRef(owner, fn, false))
 	args := fc.args(pos, n.name, fn, n.args)
 	return &irMethod{irBase{fn.result}, x, fn, n.name, xt.kind == tIface, args, pos}, fn.result
 }
 
+// overloadCall checks a call of a method the class has several of: the one whose parameters the arguments fit,
+// the arguments' types taken as they are. A call that fits two is refused.
+func (fc *funcCtx) overloadCall(n *methodCallNode, x irExpr, xt *Type, fns []*funcInfo) (irExpr, *Type) {
+	pos := n.pos
+	exprs := make([]irExpr, len(n.args))
+	types := make([]*Type, len(n.args))
+	invalid := false
+	for i, a := range n.args {
+		exprs[i], types[i] = fc.expr(a, nil)
+		invalid = invalid || types[i].kind == tInvalid
+	}
+	var fits []*funcInfo
+	for _, f := range fns {
+		if !fc.canSee(f.owner, f.private) || len(types) < len(f.params)-f.omit || len(types) > len(f.params) {
+			continue
+		}
+		ok := true
+		for i, t := range types {
+			if !assignable(t, f.params[i]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			fits = append(fits, f)
+		}
+	}
+	if invalid {
+		return bad, typInvalid
+	}
+	names := make([]string, len(types))
+	for i, t := range types {
+		names[i] = t.String()
+	}
+	switch {
+	case len(fits) == 0:
+		fc.errorf(pos, "no method %s of %s takes (%s)", n.name, xt.class.name, strings.Join(names, ", "))
+		return bad, typInvalid
+	case len(fits) > 1:
+		fc.errorf(pos, "the call fits more than one method %s of %s: %s and %s", n.name, xt.class.name,
+			fits[0].signature(), fits[1].signature())
+		return bad, typInvalid
+	}
+	fn := fits[0]
+	fc.record(pos, n.name, methodRef(fn.owner.name, fn, false))
+	args := make([]irExpr, len(exprs), max(len(exprs), len(fn.params)))
+	for i, e := range exprs {
+		args[i] = coerce(e, types[i], fn.params[i], n.args[i].position())
+	}
+	for i := len(args); i < len(fn.params); i++ {
+		args = append(args, zeroExpr(fn.params[i]))
+	}
+	return &irMethod{irBase{fn.result}, x, fn, n.name, false, args, pos}, fn.result
+}
+
 func (fc *funcCtx) superMethod(n *superMethodNode) (irExpr, *Type) {
 	pos := n.pos
 	if fc.class == nil || fc.class.super == nil || fc.inInit {
 		fc.errorf(pos, "super is only in the methods of a class that extends another")
-		return bad, typInvalid
+		return fc.rest(n.args)
 	}
 	if fc.probing(n.name) {
 		fc.c.rec.probe.members(fc, fc.class.super.typ)
 		return bad, typInvalid
 	}
+	if n.name == "" {
+		return bad, typInvalid // still to be written
+	}
 	fn := fc.class.super.methods[n.name]
 	if fn == nil || fn.private {
-		fc.errorf(pos, "%s has no method %s", fc.class.super.name, n.name)
-		return bad, typInvalid
+		fc.lacks(pos, n.name, fc.class.super.typ, true, "%s has no method %s", fc.class.super.name, n.name)
+		return fc.rest(n.args)
 	}
 	fc.record(pos, n.name, methodRef(fn.owner.name, fn, false))
 	args := fc.args(pos, n.name, fn, n.args)
@@ -520,10 +626,14 @@ func (fc *funcCtx) superCall(n *superCallNode) irStmt {
 
 func (fc *funcCtx) newExpr(n *newNode) (irExpr, *Type) {
 	m, pos := fc.m, n.pos
+	if fc.probing(n.typ.name) {
+		fc.c.rec.probe.classes(fc)
+		return fc.rest(n.args)
+	}
 	t := fc.c.resolveType(m, n.typ)
 	switch t.kind {
 	case tInvalid:
-		return bad, t
+		return fc.rest(n.args)
 	case tMap:
 		if len(n.args) > 0 {
 			fc.errorf(pos, "new Map takes no arguments")
@@ -531,6 +641,10 @@ func (fc *funcCtx) newExpr(n *newNode) (irExpr, *Type) {
 		return &irNewMap{irBase{t}, pos}, t
 	case tClass:
 		ci := t.class
+		if ci == signalBase {
+			fc.errorf(pos, "Signal is any signal: make one of a signal declared with signal Name(params)")
+			return bad, typInvalid
+		}
 		if ci.native {
 			fc.errorf(pos, "%s is the host's: scripts can't make one", ci.name)
 			return bad, typInvalid

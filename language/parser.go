@@ -38,6 +38,7 @@ type parser struct {
 	// src and comments are a script's, for doc comments
 	src      string
 	comments []comment
+	recovery
 }
 
 func parse(src string, limits Limits) (node, error) {
@@ -116,14 +117,18 @@ func (p *parser) cond() (node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !p.isOp(":") {
+	var b node
+	if p.isOp(":") {
+		p.next()
+		if b, err = p.cond(); err != nil {
+			return nil, err
+		}
+	} else {
 		t := p.peek()
-		return nil, compileErr(t.pos, "expected : but found %s", describe(t))
-	}
-	p.next()
-	b, err := p.cond()
-	if err != nil {
-		return nil, err
+		if err := p.fail(t.pos, "expected : but found %s", describe(t)); err != nil {
+			return nil, err
+		}
+		b = &badNode{scriptExpr{t.pos}}
 	}
 	if err := p.count(q.pos); err != nil {
 		return nil, err
@@ -200,6 +205,10 @@ func (p *parser) unary() (node, error) {
 }
 
 func (p *parser) primary() (node, error) {
+	if p.cut() {
+		t := p.peek()
+		return &badNode{scriptExpr{t.pos}}, p.fail(t.pos, "expected a value but found %s", describe(t))
+	}
 	t := p.next()
 	switch t.kind {
 	case tokNumber:
@@ -225,7 +234,8 @@ func (p *parser) primary() (node, error) {
 				return p.newExpr(t)
 			}
 			if keywords[t.text] {
-				return nil, compileErr(t.pos, "unexpected %q", t.text)
+				p.back()
+				return &badNode{scriptExpr{t.pos}}, p.fail(t.pos, "unexpected %q", t.text)
 			}
 		}
 		if !p.isOp("(") {
@@ -258,13 +268,20 @@ func (p *parser) primary() (node, error) {
 			}
 			if !p.isOp(")") {
 				c := p.peek()
-				return nil, compileErr(c.pos, "expected ) but found %s", describe(c))
+				return n, p.fail(c.pos, "expected ) but found %s", describe(c))
 			}
 			p.next()
 			return n, nil
 		}
 	}
-	return nil, compileErr(t.pos, "unexpected %s", describe(t))
+	if t.kind != tokEOF {
+		p.back()
+	}
+	what := "unexpected %s"
+	if p.tolerant && (t.kind == tokEOF || t.nl) {
+		what = "expected a value but found %s"
+	}
+	return &badNode{scriptExpr{t.pos}}, p.fail(t.pos, what, describe(t))
 }
 
 // mapLiteral parses the entries of a map written out, after its {.
@@ -274,7 +291,7 @@ func (p *parser) mapLiteral(t token) (node, error) {
 	}
 	defer p.leave()
 	n := &mapNode{scriptExpr: scriptExpr{t.pos}}
-	for !p.isOp("}") {
+	for !p.isOp("}") && !p.cut() {
 		k := p.next()
 		key := &literalNode{pos: k.pos}
 		switch k.kind {
@@ -285,11 +302,17 @@ func (p *parser) mapLiteral(t token) (node, error) {
 		case tokNumber:
 			key.v = Num(k.num)
 		default:
-			return nil, compileErr(k.pos, "expected a key (a name, a string or a number) but found %s", describe(k))
+			if k.kind != tokEOF {
+				p.back()
+			}
+			return n, p.fail(k.pos, "expected a key (a name, a string or a number) but found %s", describe(k))
 		}
 		if !p.isOp(":") {
 			c := p.peek()
-			return nil, compileErr(c.pos, "expected : after the key but found %s", describe(c))
+			if err := p.fail(c.pos, "expected : after the key but found %s", describe(c)); err != nil {
+				return nil, err
+			}
+			break
 		}
 		p.next()
 		v, err := p.cond()
@@ -307,7 +330,7 @@ func (p *parser) mapLiteral(t token) (node, error) {
 	}
 	if !p.isOp("}") {
 		c := p.peek()
-		return nil, compileErr(c.pos, "expected , or } but found %s", describe(c))
+		return n, p.fail(c.pos, "expected , or } but found %s", describe(c))
 	}
 	p.next()
 	return n, p.count(t.pos)
@@ -320,7 +343,7 @@ func (p *parser) call(name token) (node, error) {
 	}
 	defer p.leave()
 	n := &callNode{name: name.text, pos: name.pos}
-	if !p.isOp(")") {
+	if !p.isOp(")") && !p.cut() {
 		for {
 			arg, err := p.cond()
 			if err != nil {
@@ -335,7 +358,7 @@ func (p *parser) call(name token) (node, error) {
 	}
 	if !p.isOp(")") {
 		t := p.peek()
-		return nil, compileErr(t.pos, "expected , or ) but found %s", describe(t))
+		return n, p.fail(t.pos, "expected , or ) but found %s", describe(t))
 	}
 	p.next()
 	return n, p.count(name.pos)
@@ -344,7 +367,7 @@ func (p *parser) call(name token) (node, error) {
 // list parses expressions separated by commas up to the closing op, and the op.
 func (p *parser) list(closing string) ([]node, error) {
 	var items []node
-	for !p.isOp(closing) {
+	for !p.isOp(closing) && !p.cut() {
 		item, err := p.cond()
 		if err != nil {
 			return nil, err
@@ -357,7 +380,7 @@ func (p *parser) list(closing string) ([]node, error) {
 	}
 	if !p.isOp(closing) {
 		t := p.peek()
-		return nil, compileErr(t.pos, "expected , or %s but found %s", closing, describe(t))
+		return items, p.fail(t.pos, "expected , or %s but found %s", closing, describe(t))
 	}
 	p.next()
 	return items, nil
@@ -372,11 +395,16 @@ func (p *parser) postfix() (node, error) {
 	for {
 		switch {
 		case p.isOp("."):
-			p.next()
-			name := p.next()
-			if name.kind != tokIdent {
-				return nil, compileErr(name.pos, "expected a name after . but found %s", describe(name))
+			dot := p.next()
+			name := p.peek()
+			// A dot that ends a line, with a statement on the next one, is a name still to be written
+			if name.kind != tokIdent || (name.nl && (keywords[name.text] || p.tolerant)) {
+				if err := p.fail(name.pos, "expected a name after . but found %s", describe(name)); err != nil {
+					return nil, err
+				}
+				return &memberNode{scriptExpr{dot.pos}, x, ""}, nil
 			}
+			p.next()
 			if p.isOp("(") {
 				open := p.next()
 				if err := p.enter(open.pos); err != nil {
@@ -404,12 +432,15 @@ func (p *parser) postfix() (node, error) {
 			}
 			if !p.isOp("]") {
 				t := p.peek()
-				return nil, compileErr(t.pos, "expected ] but found %s", describe(t))
+				if err := p.fail(t.pos, "expected ] but found %s", describe(t)); err != nil {
+					return nil, err
+				}
+			} else {
+				p.next()
 			}
-			p.next()
 			x = &indexNode{scriptExpr{open.pos}, x, i}
 		case p.isOp("("):
-			return nil, compileErr(p.peek().pos, "only functions and methods can be called")
+			return x, p.fail(p.peek().pos, "only functions and methods can be called")
 		default:
 			return x, nil
 		}
@@ -430,12 +461,16 @@ func (p *parser) super(t token) (node, error) {
 		return &superCallNode{scriptExpr{t.pos}, args}, p.count(t.pos)
 	}
 	if !p.isOp(".") {
-		return nil, compileErr(t.pos, "super must be called, or a method called on it")
+		return &badNode{scriptExpr{t.pos}}, p.fail(t.pos, "super must be called, or a method called on it")
+	}
+	dot := p.next()
+	name := p.peek()
+	if name.kind != tokIdent || (p.tolerant && name.nl) {
+		return &superMethodNode{scriptExpr{dot.pos}, "", nil}, p.fail(name.pos, "super must be called, or a method called on it")
 	}
 	p.next()
-	name := p.next()
-	if name.kind != tokIdent || !p.isOp("(") {
-		return nil, compileErr(name.pos, "super must be called, or a method called on it")
+	if !p.isOp("(") {
+		return &superMethodNode{scriptExpr{name.pos}, name.text, nil}, p.fail(name.pos, "super must be called, or a method called on it")
 	}
 	p.next()
 	args, err := p.list(")")
@@ -452,11 +487,14 @@ func (p *parser) newExpr(t token) (node, error) {
 		return nil, err
 	}
 	if typ.dims > 0 {
-		return nil, compileErr(typ.pos, "make an array with [ ], not new")
+		if err := p.fail(typ.pos, "make an array with [ ], not new"); err != nil {
+			return nil, err
+		}
+		typ.dims = 0
 	}
 	if !p.isOp("(") {
 		c := p.peek()
-		return nil, compileErr(c.pos, "expected ( but found %s", describe(c))
+		return &newNode{scriptExpr{t.pos}, typ, nil}, p.fail(c.pos, "expected ( but found %s", describe(c))
 	}
 	p.next()
 	args, err := p.list(")")
@@ -468,10 +506,11 @@ func (p *parser) newExpr(t token) (node, error) {
 
 // typeExpr parses a type: a name, type arguments in < >, and any number of [].
 func (p *parser) typeExpr() (*typeExpr, error) {
-	t := p.next()
-	if t.kind != tokIdent || (keywords[t.text] && t.text != "void") {
-		return nil, compileErr(t.pos, "expected a type but found %s", describe(t))
+	t := p.peek()
+	if t.kind != tokIdent || (keywords[t.text] && t.text != "void") || p.cut() {
+		return &typeExpr{pos: t.pos}, p.fail(t.pos, "expected a type but found %s", describe(t))
 	}
+	p.next()
 	if err := p.enter(t.pos); err != nil {
 		return nil, err
 	}
@@ -492,7 +531,7 @@ func (p *parser) typeExpr() (*typeExpr, error) {
 		}
 		if !p.isOp(">") {
 			c := p.peek()
-			return nil, compileErr(c.pos, "expected , or > but found %s", describe(c))
+			return te, p.fail(c.pos, "expected , or > but found %s", describe(c))
 		}
 		p.next()
 	}
