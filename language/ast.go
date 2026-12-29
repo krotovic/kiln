@@ -159,6 +159,15 @@ type returnStmt struct {
 type blockStmt struct {
 	stmtBase
 	stmts []stmt
+	spans []span // where each statement is, its keyword and end included
+	end   int
+}
+
+type span struct{ start, end int }
+
+func (b *blockStmt) add(s stmt, start, end int) {
+	b.stmts = append(b.stmts, s)
+	b.spans = append(b.spans, span{start, end})
 }
 
 type paramDecl struct {
@@ -179,6 +188,8 @@ type funcDecl struct {
 	private  bool
 	optional bool // an interface's optional method
 	async    bool
+	broken   bool // it has syntax errors, so what isn't in it may only be unread
+	unread   bool // its parameters have syntax errors, so calls aren't held to them
 	doc      string
 	end      int // the byte offset after it
 }
@@ -203,14 +214,27 @@ type classDecl struct {
 	methods    []*funcDecl
 	ctor       *funcDecl
 	native     bool
-	isError    bool   // error class
-	param      string // a native class's type parameter: class Remote<T>
+	isError    bool     // error class
+	param      string   // a native class's type parameter: class Remote<T>
+	signal     bool     // a signal: signal Name(params) makes a class of readonly fields and its constructor
+	tags       []string // the words before a signal (export server signal ...), for the host
+	broken     bool     // it has syntax errors
+	unread     bool     // a member couldn't be read, so members may be missing because of it
+	end        int      // the byte offset after its }
 	doc        string
+}
+
+// typeParam is an interface's type parameter, T or T extends Bound.
+type typeParam struct {
+	pos   int
+	name  string
+	bound *typeExpr // nil: any type
 }
 
 type interfaceDecl struct {
 	pos     int
 	name    string
+	params  []typeParam // interface Name<T extends Bound>
 	extends []*typeExpr
 	fields  []*fieldDecl
 	methods []*funcDecl
@@ -241,6 +265,7 @@ type importName struct {
 
 type importDecl struct {
 	pos     int
+	end     int
 	from    string
 	fromPos int // the module name's string
 	names   []importName
@@ -278,4 +303,7 @@ func (d *decl) name() (string, int) {
 type moduleAST struct {
 	imports []*importDecl
 	decls   []*decl
+	// probed says that the completion probe stands where a declaration would start
+	probed bool
+	unread bool // a declaration or import couldn't be read
 }

@@ -23,6 +23,8 @@ type fgen struct {
 	// written waited for
 	async   *asyncGen
 	awaited uint32
+	// quiet is set for statements the debugger doesn't stop at
+	quiet bool
 }
 
 type loopLabels struct{ exit, next *wasm.Label }
@@ -48,6 +50,7 @@ func (g *gen) emitBody(f *wasm.Func, fn *funcInfo, class *classInfo, body *irBlo
 		}
 	}
 	g.prologue(f, g.pos(fn.mod, fn.pos))
+	g.enter(f, fn)
 	fg.block(body)
 	g.leave(f)
 	if fn.result != nil && fn.result.kind != tVoid {
@@ -114,6 +117,7 @@ func (fg *fgen) stmt(s irStmt) {
 	case *irBlock:
 		fg.block(s)
 	case *irLet:
+		fg.stop(s.pos)
 		fg.step(s.pos)
 		if s.init != nil {
 			fg.expr(s.init)
@@ -122,15 +126,18 @@ func (fg *fgen) stmt(s irStmt) {
 		}
 		f.LocalSet(fg.slots[s.slot])
 	case *irAssign:
+		fg.stop(s.pos)
 		fg.step(s.pos)
 		fg.assign(s)
 	case *irExprStmt:
+		fg.stop(s.pos)
 		fg.step(s.pos)
 		fg.expr(s.x)
 		if t := s.x.typeOf(); t.kind != tVoid {
 			f.Drop()
 		}
 	case *irIf:
+		fg.stop(s.pos)
 		fg.step(s.pos)
 		fg.expr(s.cond)
 		f.If(wasm.Void)
@@ -141,8 +148,9 @@ func (fg *fgen) stmt(s irStmt) {
 		}
 		f.End()
 	case *irLoop:
+		fg.stop(s.pos)
 		if s.init != nil {
-			fg.stmt(s.init)
+			fg.quietly(func() { fg.stmt(s.init) })
 		}
 		exit := f.Block(wasm.Void)
 		top := f.Loop(wasm.Void)
@@ -157,12 +165,14 @@ func (fg *fgen) stmt(s irStmt) {
 		fg.loops = fg.loops[:len(fg.loops)-1]
 		f.End()
 		if s.step != nil {
-			fg.stmt(s.step)
+			fg.quietly(func() { fg.stmt(s.step) })
 		}
+		fg.stop(s.pos)
 		f.Br(top)
 		f.End()
 		f.End()
 	case *irForOf:
+		fg.stop(s.pos)
 		fg.step(s.pos)
 		a, n, st, i := fg.tmp(wasm.I32), fg.tmp(wasm.I32), fg.tmp(wasm.I32), fg.tmp(wasm.I32)
 		fg.expr(s.iter)
@@ -184,6 +194,7 @@ func (fg *fgen) stmt(s irStmt) {
 		fg.loops = fg.loops[:len(fg.loops)-1]
 		f.End()
 		f.LocalGet(i).I32Const(1).Op(wasm.OpI32Add).LocalSet(i)
+		fg.stop(s.pos)
 		f.Br(top)
 		f.End()
 		f.End()
@@ -197,6 +208,7 @@ func (fg *fgen) stmt(s irStmt) {
 	case *irContinue:
 		f.Br(fg.loops[len(fg.loops)-1].next)
 	case *irReturn:
+		fg.stop(s.pos)
 		fg.step(s.pos)
 		if fg.async != nil {
 			fg.settle(s.value, s.reject)
@@ -638,7 +650,8 @@ func (fg *fgen) method(e *irMethod) {
 	case !e.iface && (e.fn.private || g.final(e.recv.typeOf().class, e.fn)):
 		f.Call(g.funcFor(e.fn).Index)
 	default:
-		fg.dispatch(o, "m", e.name, sigOf(e.fn, true), e.pos)
+		// Overloads may share a wasm signature, so a method's selector has its parameters too
+		fg.dispatch(o, "m", e.name+" "+canonSig(e.fn), sigOf(e.fn, true), e.pos)
 	}
 	fg.release(wasm.I32, o)
 }

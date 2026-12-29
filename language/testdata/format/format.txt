@@ -140,3 +140,23 @@ class A {
   private shop: Remote<Shop> = null
   f(a: Remote<Shop>, b: number): bool { return b < this.n || b > 3 }
 }
+
+=== signals and generic interfaces
+-- in --
+interface Listener<T extends Signal>{
+onSignal(signal:T):string
+}
+export server  client signal Picked(items:string[],counts:Map<string,number>)
+signal Opened(door:string)
+class Log implements Listener<Opened>,Listener<Picked>{
+onSignal(signal:Opened):string{return "opened "+signal.door}
+}
+-- want --
+interface Listener<T extends Signal> {
+  onSignal(signal: T): string
+}
+export server client signal Picked(items: string[], counts: Map<string, number>)
+signal Opened(door: string)
+class Log implements Listener<Opened>, Listener<Picked> {
+  onSignal(signal: Opened): string { return "opened " + signal.door }
+}

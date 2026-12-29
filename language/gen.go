@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"unicode"
 
@@ -50,7 +51,8 @@ type gen struct {
 	rt      map[string]*wasm.Func // runtime functions, emitted or waiting
 	rtQueue []string
 
-	static  []byte // the static data, from staticBase
+	static  []byte    // the static data, from staticBase
+	debug   *debugGen // nil unless the module is for debugging
 	strs    map[string]uint32
 	symbols map[string]int64
 
@@ -78,8 +80,8 @@ type gen struct {
 	resumes  map[*funcInfo]*wasm.Func
 }
 
-// selector is a name the dispatch table answers: a method, or a field's getter or setter, with the signature
-// its entries have.
+// selector is a name the dispatch table answers: a method (its name, a space and its canonSig), or a field's
+// getter or setter, with the signature its entries have.
 type selector struct {
 	kind string // "m", "get" or "set"
 	name string
@@ -141,6 +143,9 @@ func (g *gen) run() ([]byte, *scriptMeta, error) {
 	imp(impParseNum, []wasm.ValType{i32, i32}, []wasm.ValType{i32})
 	imp(impFmod, []wasm.ValType{f64, f64}, []wasm.ValType{f64})
 	imp(impRelease, []wasm.ValType{i32}, nil)
+	if g.c.debug {
+		imp(impStop, []wasm.ValType{i32, i32, i32}, nil)
+	}
 	for _, name := range []string{"heap", "hp", "steps", "depth", "alloc", "since", "handles", "hfree", "hnext",
 		"natives", "npos", "msp", "msphi", "qhead", "qtail"} {
 		g.globals[name] = g.m.GlobalI32(true, 0)
@@ -162,6 +167,9 @@ func (g *gen) run() ([]byte, *scriptMeta, error) {
 				g.constGlbs[k] = g.m.GlobalI32(true, 0)
 			}
 		}
+	}
+	if g.c.debug {
+		g.setupDebug()
 	}
 	if err := g.emitFuncs(); err != nil {
 		return nil, nil, err
@@ -196,6 +204,11 @@ func (g *gen) run() ([]byte, *scriptMeta, error) {
 		return nil, nil, err
 	}
 	g.m.Custom(metaSection, meta)
+	if g.debug != nil {
+		if err := g.writeDebug(); err != nil {
+			return nil, nil, err
+		}
+	}
 	bin, err := g.m.Encode()
 	return bin, g.meta, err
 }
@@ -405,6 +418,10 @@ func (g *gen) typeMeta(t *Type) typeMeta {
 		k, e := g.typeMeta(t.key), g.typeMeta(t.elem)
 		tm.K, tm.Key, tm.E = "m", &k, &e
 	case tClass:
+		if t.class == signalBase {
+			tm.K = "g"
+			break
+		}
 		tm.K, tm.C = "c", g.classIdx[t.class]
 	case tPromise:
 		e := g.typeMeta(t.elem)
@@ -427,6 +444,14 @@ func (g *gen) typeMetas(ts []*Type) []typeMeta {
 	return out
 }
 
+// methodExport names the export that runs overload k of the method name of class i: m3.name, m3.name#1.
+func methodExport(i int, name string, k int) string {
+	if k == 0 {
+		return fmt.Sprintf("m%d.%s", i, name)
+	}
+	return fmt.Sprintf("m%d.%s#%d", i, name, k)
+}
+
 func classSize(ci *classInfo) int {
 	if ci.native {
 		return headerSize + 8
@@ -447,17 +472,28 @@ func (g *gen) classMeta(ci *classInfo) classMeta {
 		cm.Fields = append(cm.Fields, fieldMeta{Name: f.name, Type: g.typeMeta(f.typ), Canon: canon(f.typ),
 			Offset: headerSize + 8*f.slot, Private: f.private, Readonly: f.readonly})
 	}
-	for name, fn := range ci.methods {
-		mm := &methodMeta{Params: g.typeMetas(fn.params), Result: g.typeMeta(fn.result), Private: fn.private,
-			Sig: fn.signature(), Canon: canonSig(fn)}
-		if !ci.native && !fn.private {
-			mm.Export = fmt.Sprintf("m%d.%s", g.classIdx[ci], name)
+	for name := range ci.methods {
+		for k, fn := range ci.overloadsOf(name) {
+			mm := &methodMeta{Params: g.typeMetas(fn.params), Result: g.typeMeta(fn.result), Private: fn.private,
+				Sig: fn.signature(), Canon: canonSig(fn)}
+			if !ci.native && !fn.private {
+				mm.Export = methodExport(g.classIdx[ci], name, k)
+			}
+			if k == 0 {
+				cm.Methods[name] = mm
+			}
+			if len(ci.overloads[name]) > 1 {
+				if cm.Overloads == nil {
+					cm.Overloads = map[string][]*methodMeta{}
+				}
+				cm.Overloads[name] = append(cm.Overloads[name], mm)
+			}
 		}
-		cm.Methods[name] = mm
 	}
 	if ci.ctor != nil {
 		cm.Ctor = g.typeMetas(ci.ctor.params)
 	}
+	cm.Signal, cm.Tags = ci.signal, ci.tags
 	return cm
 }
 
@@ -523,7 +559,7 @@ func (g *gen) declareFuncs() {
 			case d.class != nil && !d.sym.class.native:
 				ci := d.sym.class
 				for _, md := range d.class.methods {
-					if fn := ci.methods[md.name]; fn != nil && fn.owner == ci {
+					if fn := ci.byDecl[md]; fn != nil {
 						g.funcs[fn] = g.m.Func(ci.name+"."+fn.name, sigOf(fn, true))
 					}
 				}
@@ -531,8 +567,13 @@ func (g *gen) declareFuncs() {
 			}
 		}
 	}
-	for fn, info := range g.frames {
-		g.resumes[fn] = g.m.Func(info.class.name+" resume", wasm.FuncType{Params: []wasm.ValType{wasm.I32}})
+	// in the classes' order, so that the same sources make the same module
+	for _, ci := range g.classes {
+		info := g.frameOf[ci]
+		if info == nil {
+			continue
+		}
+		g.resumes[info.fn] = g.m.Func(info.class.name+" resume", wasm.FuncType{Params: []wasm.ValType{wasm.I32}})
 	}
 }
 
@@ -549,9 +590,9 @@ func (g *gen) emitFuncs() error {
 			case d.class != nil && !d.sym.class.native:
 				ci := d.sym.class
 				for _, md := range d.class.methods {
-					if fn := ci.methods[md.name]; fn != nil && fn.owner == ci && fn.async {
+					if fn := ci.byDecl[md]; fn != nil && fn.async {
 						g.emitAsync(fn, ci)
-					} else if fn != nil && fn.owner == ci {
+					} else if fn != nil {
 						g.emitBody(g.funcs[fn], fn, ci, fn.body)
 					}
 				}
@@ -583,7 +624,7 @@ func (g *gen) final(static *classInfo, fn *funcInfo) bool {
 	}
 	v := true
 	for _, k := range g.classes {
-		if k.isA(static) && k.methods[fn.name] != fn {
+		if k.isA(static) && k.overloadLike(fn) != fn {
 			v = false
 			break
 		}
@@ -761,7 +802,13 @@ func sameSig(a, b wasm.FuncType) bool {
 func (g *gen) entryFor(s selector, k *classInfo) *wasm.Func {
 	switch s.kind {
 	case "m":
-		fn := k.methods[s.name]
+		name, want, _ := strings.Cut(s.name, " ")
+		var fn *funcInfo
+		for _, f := range k.overloadsOf(name) {
+			if canonSig(f) == want {
+				fn = f
+			}
+		}
 		if fn == nil || fn.private || !sameSig(sigOf(fn, true), s.sig) {
 			return nil
 		}
@@ -893,8 +940,10 @@ func (g *gen) emitExports() {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			if fn := ci.methods[name]; !fn.private {
-				g.m.Export(fmt.Sprintf("m%d.%s", i, name), wasm.ExportFunc, g.funcFor(fn).Index)
+			for k, fn := range ci.overloadsOf(name) {
+				if !fn.private {
+					g.m.Export(methodExport(i, name, k), wasm.ExportFunc, g.funcFor(fn).Index)
+				}
 			}
 		}
 	}

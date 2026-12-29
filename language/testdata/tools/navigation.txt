@@ -183,3 +183,40 @@ class Car {
 export function main(): string { return new Car().na‸me }
 -- hover --
 (field) Car.name: string
+
+=== hover on a signal's field, and the signal goes to its declaration
+-- script/main --
+// A door opened.
+signal Opened(door: string)
+export function main(): string {
+  const s = new Ope‸ned("front")
+  return s.door
+}
+-- hover --
+class Opened
+A door opened.
+-- definition --
+script/main:2:8
+
+=== hover on a signal's field
+-- script/main --
+signal Opened(door: string)
+export function main(): string {
+  return new Opened("front").do‸or
+}
+-- hover --
+(readonly field) Opened.door: string
+-- definition --
+script/main:1:15
+
+=== hover on an overloaded method shows the one called
+-- script/main --
+class Pen {
+  write(text: string): string { return text }
+  write(text: string, times: number): string { return text + str(times) }
+}
+export function main(): string { return new Pen().wri‸te("a", 2) }
+-- hover --
+(method) Pen.write(text: string, times: number): string
+-- definition --
+script/main:3:3

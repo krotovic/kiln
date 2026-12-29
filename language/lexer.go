@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type tokenKind uint8
@@ -52,6 +53,30 @@ func lex(src string) ([]token, error) {
 func lexScript(src string) ([]token, []comment, error) { return lexMode(src, true) }
 
 func lexMode(src string, script bool) ([]token, []comment, error) {
+	var failed *Error
+	toks, comments := lexAll(src, script, func(err *Error) bool {
+		failed = err
+		return false
+	})
+	if failed != nil {
+		return nil, nil, failed
+	}
+	return toks, comments, nil
+}
+
+// lexTolerant reads a script's tokens past what isn't one, for tools, and gives every error it met.
+func lexTolerant(src string) ([]token, []comment, []*Error) {
+	var errs []*Error
+	toks, comments := lexAll(src, true, func(err *Error) bool {
+		errs = append(errs, err)
+		return true
+	})
+	return toks, comments, errs
+}
+
+// lexAll reads the tokens of src. It gives each error to fail, and goes on when that says so: a text that doesn't
+// end does with its line, a comment with the source, a bad number stands, and other characters are left out.
+func lexAll(src string, script bool, fail func(*Error) bool) ([]token, []comment) {
 	ops := operators
 	if script {
 		ops = scriptOperators
@@ -76,7 +101,12 @@ func lexMode(src string, script bool) ([]token, []comment, error) {
 		case script && c == '/' && i+1 < len(src) && src[i+1] == '*':
 			end := strings.Index(src[i+2:], "*/")
 			if end < 0 {
-				return nil, nil, compileErr(i, "unterminated comment")
+				if !fail(compileErr(i, "unterminated comment")) {
+					return nil, nil
+				}
+				comments = append(comments, comment{start: i, end: len(src), text: src[i:]})
+				i = len(src)
+				continue
 			}
 			if strings.Contains(src[i:i+2+end], "\n") {
 				nl = true
@@ -99,21 +129,31 @@ func lexMode(src string, script bool) ([]token, []comment, error) {
 				}
 			}
 			f, err := strconv.ParseFloat(strings.ReplaceAll(src[start:i], "_", ""), 64)
-			if err != nil || math.IsInf(f, 0) {
-				return nil, nil, compileErr(start, "bad number %q", src[start:i])
+			var bad *Error
+			switch {
+			case err != nil || math.IsInf(f, 0):
+				bad = compileErr(start, "bad number %q", src[start:i])
+			case i < len(src) && src[i] == '_':
+				bad = compileErr(i, "a _ in a number goes between two digits, as in 1_000_000")
+			case i < len(src) && isIdentStart(src[i]):
+				bad = compileErr(start, "bad number %q", src[start:i+1])
 			}
-			if i < len(src) && src[i] == '_' {
-				return nil, nil, compileErr(i, "a _ in a number goes between two digits, as in 1_000_000")
-			}
-			if i < len(src) && isIdentStart(src[i]) {
-				return nil, nil, compileErr(start, "bad number %q", src[start:i+1])
+			if bad != nil {
+				if !fail(bad) {
+					return nil, nil
+				}
+				for f = 0; i < len(src) && (isIdentStart(src[i]) || isDigit(src[i])); i++ {
+				}
 			}
 			toks = append(toks, token{kind: tokNumber, num: f, pos: start, nl: nl})
 		case c == '"' || (script && c == '\''):
 			start := i
 			text, next, err := lexString(src, i, script)
 			if err != nil {
-				return nil, nil, err
+				if !fail(err) {
+					return nil, nil
+				}
+				next = stringEnd(src, i)
 			}
 			i = next
 			toks = append(toks, token{kind: tokString, text: text, pos: start, nl: nl})
@@ -133,9 +173,19 @@ func lexMode(src string, script bool) ([]token, []comment, error) {
 			}
 			if op == "" {
 				if !script && strings.ContainsRune(".[]{};='", rune(c)) {
-					return nil, nil, compileErr(i, "%q is not allowed in an expression", string(c))
+					fail(compileErr(i, "%q is not allowed in an expression", string(c)))
+					return nil, nil
 				}
-				return nil, nil, compileErr(i, "unexpected %q", string(src[i]))
+				what, size := string(src[i]), 1
+				if script {
+					r, n := utf8.DecodeRuneInString(src[i:])
+					what, size = string(r), n
+				}
+				if !fail(compileErr(i, "unexpected %q", what)) {
+					return nil, nil
+				}
+				i += size
+				continue
 			}
 			toks = append(toks, token{kind: tokOp, text: op, pos: i, nl: nl})
 			i += len(op)
@@ -145,12 +195,25 @@ func lexMode(src string, script bool) ([]token, []comment, error) {
 			emitted, nl = len(toks), false
 		}
 	}
-	return append(toks, token{kind: tokEOF, pos: len(src), end: len(src), nl: nl}), comments, nil
+	return append(toks, token{kind: tokEOF, pos: len(src), end: len(src), nl: nl}), comments
+}
+
+// stringEnd is where a text that can't be read ends: after its closing quote, or at the end of the line.
+func stringEnd(src string, i int) int {
+	quote := src[i]
+	for i++; i < len(src) && src[i] != '\n'; i++ {
+		if src[i] == '\\' && i+1 < len(src) && src[i+1] != '\n' {
+			i++
+		} else if src[i] == quote {
+			return i + 1
+		}
+	}
+	return i
 }
 
 // lexString reads the string literal starting at src[i] and returns its text and the offset after it.
 // Expressions allow only \" and \\; scripts also \', \n, \t and \r, and strings in single quotes.
-func lexString(src string, i int, script bool) (string, int, error) {
+func lexString(src string, i int, script bool) (string, int, *Error) {
 	start := i
 	quote := src[i]
 	var b strings.Builder

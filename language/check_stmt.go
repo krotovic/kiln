@@ -1,21 +1,37 @@
 package language
 
 // stmts checks statements in the current scope. It returns their code, and whether they always return.
-func (fc *funcCtx) stmts(list []stmt) (*irBlock, bool) {
-	block := &irBlock{stmts: make([]irStmt, 0, len(list))}
-	returns := false
-	for _, s := range list {
+func (fc *funcCtx) stmts(b *blockStmt) (*irBlock, bool) {
+	block := &irBlock{stmts: make([]irStmt, 0, len(b.stmts))}
+	returns, over := false, false
+	for i, s := range b.stmts {
+		if i < len(b.spans) {
+			fc.at = b.spans[i]
+		}
 		code, r := fc.stmt(s)
 		block.stmts = append(block.stmts, code)
 		returns = returns || r
+		if !over && (r || leaves(s)) {
+			over = true
+			fc.neverRuns(b, i)
+		}
 	}
 	return block, returns
 }
 
+// leaves reports whether a statement leaves the turn of the loop it is in.
+func leaves(s stmt) bool {
+	switch s.(type) {
+	case *breakStmt, *continueStmt:
+		return true
+	}
+	return false
+}
+
 func (fc *funcCtx) block(b *blockStmt) (*irBlock, bool) {
 	fc.push()
-	defer fc.pop()
-	return fc.stmts(b.stmts)
+	defer fc.pop(b.end)
+	return fc.stmts(b)
 }
 
 func (fc *funcCtx) cond(n node) irExpr {
@@ -44,8 +60,12 @@ func (fc *funcCtx) stmt(s stmt) (irStmt, bool) {
 		case *callNode, *methodCallNode, *superMethodNode, *newNode:
 		case *superCallNode:
 			fc.errorf(s.pos, "super(…) is only the first statement of a constructor")
+		case *badNode:
 		default:
-			fc.errorf(s.pos, "this does nothing: assign its value, or call something")
+			// A name or member still being written says what it lacks itself
+			if m, ok := s.x.(*memberNode); !ok || m.name != "" {
+				fc.errorf(s.pos, "this does nothing: assign its value, or call something")
+			}
 		}
 		x, _ := fc.expr(s.x, nil)
 		return &irExprStmt{x: x, pos: s.pos}, false
@@ -66,11 +86,16 @@ func (fc *funcCtx) stmt(s stmt) (irStmt, bool) {
 		return &irLoop{cond: cond, body: body, pos: s.pos}, false
 	case *forStmt:
 		fc.push()
-		defer fc.pop()
+		defer fc.pop(s.body.end)
+		first := len(fc.vars)
 		loop := &irLoop{pos: s.pos}
-		fc.header = true
+		fc.header, fc.at = true, span{}
 		if s.init != nil {
 			loop.init, _ = fc.stmt(s.init)
+		}
+		// every turn stops at the loop itself, where its variable is
+		for i := first; i < len(fc.vars); i++ {
+			fc.from(i, s.pos-1)
 		}
 		if s.cond != nil {
 			loop.cond = fc.cond(s.cond)
@@ -96,8 +121,10 @@ func (fc *funcCtx) stmt(s stmt) (irStmt, bool) {
 			fc.errorf(s.iter.position(), "for … of goes through arrays, not a %s", it)
 		}
 		fc.push()
-		defer fc.pop()
+		defer fc.pop(s.body.end)
+		fc.at = span{}
 		slot := fc.declare(s.name, elem, s.constant, s.pos).slot
+		fc.from(slot, s.pos-1)
 		fc.loops++
 		body, _ := fc.block(s.body)
 		fc.loops--
@@ -143,7 +170,10 @@ func (fc *funcCtx) let(s *letStmt) irStmt {
 			}
 			t = want
 		}
-		slot := fc.declare(s.name, t, s.constant, s.pos).slot
+		l := fc.declare(s.name, t, s.constant, s.pos)
+		l.let, l.at = s, fc.at
+		slot := l.slot
+		fc.from(slot, a.pos)
 		return fc.awaitInto(promise, pt, &irTarget{kind: targetLocal, t: t, slot: slot, pos: s.pos}, nil, a.pos)
 	}
 	var init irExpr
@@ -167,7 +197,9 @@ func (fc *funcCtx) let(s *letStmt) irStmt {
 			t = it
 		}
 	}
-	slot := fc.declare(s.name, t, s.constant, s.pos).slot
+	l := fc.declare(s.name, t, s.constant, s.pos)
+	l.let, l.at = s, fc.at
+	slot := l.slot
 	return &irLet{slot: slot, t: t, init: init, pos: s.pos}
 }
 
@@ -205,6 +237,7 @@ func (fc *funcCtx) destructure(s *letStmt) irStmt {
 			}
 		}
 		slot := fc.declare(name, t, s.constant, s.namePos[i]).slot
+		fc.from(slot, a.pos)
 		targets[i] = &irTarget{kind: targetLocal, t: t, slot: slot, pos: s.namePos[i]}
 	}
 	return fc.awaitInto(promise, pt, targets[0], targets[1], a.pos)
@@ -349,10 +382,14 @@ func (fc *funcCtx) assign(s *assignStmt) irStmt {
 		fc.expr(s.value, nil)
 		return &irNop{}
 	}
+	fc.lacking = nil
 	target := fc.target(s.target)
 	if target == nil {
+		lacking := fc.lacking
 		if s.value != nil {
-			fc.expr(s.value, nil)
+			_, t := fc.expr(s.value, nil)
+			fc.lacking = lacking
+			fc.lackingIs(t)
 		}
 		return &irNop{}
 	}
@@ -458,13 +495,14 @@ func (fc *funcCtx) target(n node) *irTarget {
 			if sym := fc.m.symbols[n.name]; sym != nil && sym.kind == symConst {
 				fc.errorf(n.pos, "%s is a constant", n.name)
 			} else {
-				fc.errorf(n.pos, "unknown variable %s", n.name)
+				fc.unknownValue(n.pos, n.name, "unknown variable", false)
 			}
 			return nil
 		}
 		if l.constant {
 			fc.errorf(n.pos, "%s is a constant", n.name)
 		}
+		l.set = true
 		fc.record(n.pos, n.name, localRef(l, n.name, fc.m, false))
 		return &irTarget{kind: targetLocal, t: l.typ, slot: l.slot, pos: n.pos}
 	case *memberNode:
@@ -482,11 +520,16 @@ func (fc *funcCtx) target(n node) *irTarget {
 		case tIface:
 			f = xt.iface.fields[n.name]
 		case tArray, tString, tMap:
-			fc.errorf(n.pos, "%s can't be set", n.name)
+			if n.name != "" {
+				fc.errorf(n.pos, "%s can't be set", n.name)
+			}
 			return nil
 		}
+		if n.name == "" {
+			return nil // still to be written
+		}
 		if f == nil {
-			fc.errorf(n.pos, "%s has no field %s", xt, n.name)
+			fc.lacks(n.pos, n.name, xt, false, "%s has no field %s", xt, n.name)
 			return nil
 		}
 		if xt.kind == tClass && !fc.canSee(f.owner, f.private) {
@@ -526,6 +569,8 @@ func (fc *funcCtx) target(n node) *irTarget {
 		}
 		return &irTarget{kind: targetIndex, t: xt.elem, x: x, i: i, pos: n.pos}
 	}
-	fc.errorf(n.position(), "only variables, fields and array elements can be set")
+	if _, ok := n.(*badNode); !ok {
+		fc.errorf(n.position(), "only variables, fields and array elements can be set")
+	}
 	return nil
 }

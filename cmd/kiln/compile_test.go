@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/krotovic/kiln/language"
+	"github.com/krotovic/kiln/wasm"
 )
 
 const bellHost = `
@@ -79,6 +80,23 @@ func TestCompileMatchesTheLibrary(t *testing.T) {
 	}
 	script.Close()
 
+}
+
+func TestCompileMakesModulesForDebugging(t *testing.T) {
+	req := bellRequest()
+	req.Jobs = []Job{{Entry: "script/main", Debug: true}, {Entry: "script/main"}, {Entry: "script/broken", Debug: true}}
+	resp, err := Compile(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []bool{true, false} {
+		if _, got := wasm.CustomSection(resp.Results[i].Module, "alo.debug"); got != want {
+			t.Errorf("job %d has the section: %v", i, got)
+		}
+	}
+	if broken := resp.Results[2]; len(broken.Module) > 0 || len(broken.Diagnostics) == 0 {
+		t.Errorf("a broken script gave %+v", broken)
+	}
 }
 
 func TestCompileReportsProblems(t *testing.T) {

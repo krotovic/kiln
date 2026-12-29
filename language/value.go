@@ -102,9 +102,50 @@ func (v Value) String() string {
 			return "[" + r.class.name + "]"
 		case *scriptRef:
 			return "[" + r.in.script.meta.Classes[r.class].Name + "]"
+		case *Record:
+			return "[" + r.Name() + "]"
 		}
 	}
 	return ""
+}
+
+// Record is a signal as hosts carry it between scripts: the data of an object of a signal's class, apart from
+// any script. Class is the class as "module:Name"; Fields are its fields, in their class's order.
+type Record struct {
+	Class  string
+	Fields []RecordField
+}
+
+type RecordField struct {
+	Name  string
+	Value Value
+}
+
+// Name is the record's class without its module.
+func (r *Record) Name() string {
+	if i := strings.LastIndexByte(r.Class, ':'); i >= 0 {
+		return r.Class[i+1:]
+	}
+	return r.Class
+}
+
+// Get is the field name's value; false when it has none.
+func (r *Record) Get(name string) (Value, bool) {
+	for _, f := range r.Fields {
+		if f.Name == name {
+			return f.Value, true
+		}
+	}
+	return Value{}, false
+}
+
+// RecordValue makes a value of a record, for a script that takes a signal of its class (or any, Signal).
+func RecordValue(r *Record) Value { return Value{kind: Object, ref: r} }
+
+// AsRecord is the signal the value holds, which a script gave the host.
+func (v Value) AsRecord() (*Record, bool) {
+	r, ok := v.ref.(*Record)
+	return r, ok
 }
 
 // Interface returns the value as a Go float64, string or bool (nil for no value and null, an []any for an array,

@@ -108,6 +108,10 @@ export native class Remote<T> {
   readonly name: string
   call(method: string, ...args: T): Promise<T, ProbeError>
 }
+// relay gives a signal back as hosts carry it: a new object of its class with its fields; told writes a signal as
+// its name and fields, "Hit by=bee damage=2"
+export native function relay(s: Signal): Signal
+export native function told(s: Signal): string
 `,
 		Natives: map[string]NativeFunc{
 			"log": func(c *Call, _ Value, args []Value) (Value, error) {
@@ -145,6 +149,20 @@ export native class Remote<T> {
 					}
 				}
 				return Str(strings.Join(parts, ";") + "|" + args[1].str), nil
+			},
+			"relay": func(_ *Call, _ Value, args []Value) (Value, error) {
+				return args[0], nil
+			},
+			"told": func(_ *Call, _ Value, args []Value) (Value, error) {
+				r, ok := args[0].AsRecord()
+				if !ok {
+					return Value{}, errors.New("not a signal")
+				}
+				out := r.Name()
+				for _, f := range r.Fields {
+					out += " " + f.Name + "=" + f.Value.String()
+				}
+				return Str(out), nil
 			},
 			"remote": func(_ *Call, _ Value, args []Value) (Value, error) {
 				return probeHost.Object("Remote", args[0].str)

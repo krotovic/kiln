@@ -31,6 +31,7 @@ func TestWriteRuntimeFixtures(t *testing.T) {
 	type fixtureCase struct {
 		Name   string  `json:"name"`
 		Module string  `json:"module"`
+		Debug  string  `json:"debug"` // the same, compiled for debugging
 		Want   *string `json:"want,omitempty"`
 		Logs   *string `json:"logs,omitempty"`
 		Eval   *string `json:"eval,omitempty"`
@@ -54,7 +55,11 @@ func TestWriteRuntimeFixtures(t *testing.T) {
 				t.Fatalf("%s: %v", c.name, DiagnosticsError(diags))
 			}
 			name := fmt.Sprintf("%s-%d", strings.TrimSuffix(c.file, ".txt"), i)
-			cases = append(cases, fixtureCase{Name: c.file + "/" + c.name, Module: write(name, s), Want: c.want, Logs: c.logs, Eval: c.eval})
+			d, diags := CompileScript("script/main", MapSource(c.modules), ScriptOptions{Hosts: []*HostModule{probeHost}, Debug: true})
+			if len(diags) > 0 {
+				t.Fatalf("%s: %v", c.name, DiagnosticsError(diags))
+			}
+			cases = append(cases, fixtureCase{Name: c.file + "/" + c.name, Module: write(name, s), Debug: write(name+"-debug", d), Want: c.want, Logs: c.logs, Eval: c.eval})
 		}
 	}
 
@@ -77,6 +82,92 @@ export default class Door implements Behaviour {
   }
 }`, DefaultScriptLimits, []*HostModule{{Name: "host", Source: behaviourHost, Natives: map[string]NativeFunc{
 			"log": func(*Call, Value, []Value) (Value, error) { return Value{}, nil }}}}},
+		"swap-old": {`
+import { Tag, tag } from "objects"
+interface Named { title(): string }
+class Item implements Named {
+  name: string
+  next: Item
+  constructor(name: string) { this.name = name }
+  title(): string { return this.name }
+}
+class Old { x = 1 }
+class Grown { a = 1 }
+export default class Swap {
+  jump = 1
+  speed = 2
+  count = 0
+  gone = 1
+  turned = 1
+  private secret = "s"
+  readonly fixed = 5
+  names: string[] = ["a"]
+  same: string[] = ["a", "b"]
+  words: Map<string, number[]> = new Map<string, number[]>()
+  bag: Item[] = []
+  held: Item = null
+  shown: Named = null
+  mark: Tag = null
+  old: Old = null
+  grown: Grown = null
+  me: Swap = null
+  fill(): void {
+    this.count = 7
+    this.gone = 2
+    this.turned = 3
+    this.secret = "told"
+    this.names.push("ž")
+    this.words.set("one", [1, 2])
+    const none: number[] = []
+    this.words.set("two", none)
+    const a = new Item("apple")
+    a.next = new Item("pear")
+    a.next.next = a
+    this.bag.push(a, a.next)
+    this.held = a
+    this.shown = a.next
+    this.mark = tag("bell")
+    this.old = new Old()
+    this.grown = new Grown()
+    this.me = this
+  }
+}`, DefaultScriptLimits, []*HostModule{{Name: "objects", Source: objectHost().Source, Declarations: true}}},
+		"swap-new": {`
+import { Tag } from "objects"
+interface Named { title(): string }
+class Item implements Named {
+  name: string
+  next: Item
+  constructor(name: string) { this.name = name }
+  title(): string { return "a " + this.name }
+}
+class Grown { a = 1; b = 2 }
+export default class Swap {
+  extra = "new"
+  speed = 20
+  jump = 10
+  count = 100
+  turned = "text"
+  private secret = "t"
+  readonly fixed = 6
+  names: string[] = []
+  same: string[] = ["c"]
+  words: Map<string, number[]> = new Map<string, number[]>()
+  bag: Item[] = []
+  held: Item = null
+  shown: Named = null
+  mark: Tag = null
+  grown: Grown = null
+  me: Swap = null
+  tell(): string {
+    let words = ""
+    for (const w of this.words.keys()) { words = words + w + str(this.words.get(w).length) }
+    const all: string[] = [str(this.count), this.secret, this.names.join("+"), words, this.held.title(), this.shown.title(),
+      str(this.held.next == this.bag[1] && this.held.next.next == this.held), this.mark.name, str(this.grown == null),
+      str(this.me == this)]
+    return all.join(" ")
+  }
+}`, DefaultScriptLimits, []*HostModule{{Name: "objects", Source: objectHost().Source, Declarations: true}}},
 		"churn": {`
 class Node {
   next: Node
@@ -153,6 +244,12 @@ export default class User {
 		hosts  []*HostModule
 	}{benchCalls, unbounded, nil}
 	modules := map[string]string{}
+	debugged, diags := CompileScript("script/main", MapSource{"script/main": debugMain, "script/lib": debugLib},
+		ScriptOptions{Hosts: []*HostModule{probeHost}, Debug: true})
+	if len(diags) > 0 {
+		t.Fatal(DiagnosticsError(diags))
+	}
+	modules["debugged"] = write("debugged", debugged)
 	hostSources := map[string]string{"test": probeHost.Source, "host": behaviourHost, "objects": objectHost().Source}
 	for name, e := range extras {
 		s, diags := CompileScript("script/main", MapSource{"script/main": e.src}, ScriptOptions{Limits: e.limits, Hosts: e.hosts})

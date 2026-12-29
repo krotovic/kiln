@@ -8,6 +8,7 @@ import {
   NativeObject,
   ScriptError,
   ScriptObject,
+  SignalRecord,
   type Call,
   type HostModule,
   type Resolver,
@@ -17,7 +18,7 @@ import {
 // The fixtures are the Go compiler's: the shared cases (language/testdata/scripts) compiled to
 // WebAssembly, and how Go formats and parses numbers (js/scripts/fixtures.mjs writes them before the tests).
 interface Fixtures {
-  cases: { name: string; module: string; want?: string; logs?: string; eval?: string }[];
+  cases: { name: string; module: string; debug: string; want?: string; logs?: string; eval?: string }[];
   modules: Record<string, string>;
   hosts: Record<string, string>;
   formats: { bits: string; text: string }[];
@@ -64,6 +65,11 @@ const testHost: HostModule = {
     "ProbeError.code": (_call, self) => (self as NativeObject).payload as string,
     describe: (_call, _self, [entries, more]) =>
       [...((entries as Map<string, Value> | null) ?? [])].map(([k, v]) => `${k}=${v}`).join(";") + `|${more}`,
+    relay: (_call, _self, [s]) => s,
+    told: (_call, _self, [s]) => {
+      if (!(s instanceof SignalRecord)) throw new Error("not a signal");
+      return [s.name, ...s.fields.map(([n, v]) => `${n}=${text(v)}`)].join(" ");
+    },
     remote: (_call, _self, [name]) => hostObject(testHost, "Remote", name),
     "Remote.name": (_call, self) => (self as NativeObject).payload as string,
     "Remote.call": (call, self, [method, ...args]) =>
@@ -83,6 +89,14 @@ const testHost: HostModule = {
 };
 
 /** A value written as the cases' want sections write it (show in script_test.go) */
+/** A value's text form, as str() writes it */
+function text(v: Value): string {
+  if (typeof v === "number") return formatNumber(v);
+  if (Array.isArray(v)) return "[array]";
+  if (v instanceof Map) return "[map]";
+  return String(v);
+}
+
 function show(v: Value): string {
   if (typeof v === "string") return quote(v);
   if (typeof v === "number") return formatNumber(v);
@@ -94,7 +108,8 @@ function show(v: Value): string {
   return "?";
 }
 
-for (const c of fixtures.cases) {
+// a module made for debugging runs as any other
+for (const c of fixtures.cases.flatMap((c) => [c, { ...c, name: c.name + " (debug)", module: c.debug }])) {
   test(`case ${c.name}`, async () => {
     const script = await loadScript(moduleBytes(c.module), { hosts: [testHost] });
     const data: CaseData = { logs: [], pending: [] };

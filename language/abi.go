@@ -11,7 +11,7 @@ import (
 // js/src): the memory layout, the imports and exports, the error codes with their messages,
 // and the metadata the module carries. A change to any of it is a new abiVersion.
 
-const abiVersion = 2
+const abiVersion = 4
 
 // metaSection is the custom section that holds a module's metadata.
 const metaSection = "alo.script"
@@ -119,8 +119,8 @@ type hostMeta struct {
 }
 
 // typeMeta is a type as the host sees it. K is n (number), s (string), b (bool), v (void), a (array of E),
-// m (map of Key to E), c (an object of class C), i (an object of an interface), or p (a promise of E, which
-// fails with Err).
+// m (map of Key to E), c (an object of class C), i (an object of an interface), g (a signal of any class:
+// Signal), or p (a promise of E, which fails with Err).
 type typeMeta struct {
 	K   string    `json:"k"`
 	E   *typeMeta `json:"e,omitempty"`
@@ -140,8 +140,15 @@ type classMeta struct {
 	Size    int                    `json:"size"`
 	Fields  []fieldMeta            `json:"fields"`
 	Methods map[string]*methodMeta `json:"methods"`
+	// Overloads are, for a name the class has several methods of, all of them in declaration order (Methods holds
+	// the first). A host calling one by name runs the one whose parameters its arguments fit.
+	Overloads map[string][]*methodMeta `json:"overloads,omitempty"`
 	// Ctor is the constructor's parameters
 	Ctor []typeMeta `json:"ctor"`
+	// Signal says the class is a signal's: hosts carry its objects as data (a Record), its fields by name. Tags
+	// are the words written before its signal.
+	Signal bool     `json:"signal,omitempty"`
+	Tags   []string `json:"tags,omitempty"`
 }
 
 type fieldMeta struct {
@@ -193,6 +200,9 @@ func canon(t *Type) string {
 		}
 		return t.class.mod.id + ":" + t.class.name
 	case tIface:
+		if t.iface.canonName != "" {
+			return t.iface.mod.id + ":" + t.iface.canonName
+		}
 		return t.iface.mod.id + ":" + t.iface.name
 	case tPromise:
 		if t.key != nil {

@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
-use wasmtime::{AsContext, AsContextMut, Caller, Engine, Func, Linker, Memory, Store, TypedFunc, Val};
+use wasmtime::{AsContext, AsContextMut, Caller, Engine, Func, Global, Linker, Memory, Store, TypedFunc, Val};
 
+use super::debug::{self, Debugger, Told};
 use super::meta::{
     HEADER, MAP_REF_VALS, MAP_STR_KEYS, PROMISE_REF, PROMISE_STRING, PROMISE_VALUE, SCRATCH, TAG_ARR_REFS,
     TAG_ARR_VALS, TAG_CLASS, TypeMeta,
@@ -24,48 +25,63 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// The runtime's exports a host calls, found once an instance is made.
 #[derive(Clone)]
-struct Runtime {
+pub(super) struct Runtime {
     instance: wasmtime::Instance,
     memory: Memory,
     begin: TypedFunc<(), ()>,
     end: TypedFunc<(), i32>,
     init: TypedFunc<(), ()>,
     str_new: TypedFunc<i32, i32>,
-    arr_new: TypedFunc<(i32, i32), i32>,
-    map_new: TypedFunc<i32, i32>,
-    map_put: TypedFunc<i32, ()>,
+    pub(super) arr_new: TypedFunc<(i32, i32), i32>,
+    pub(super) map_new: TypedFunc<i32, i32>,
+    pub(super) map_put: TypedFunc<i32, ()>,
     handle_new: TypedFunc<i32, i32>,
     handle_get: TypedFunc<i32, i32>,
     handle_drop: TypedFunc<i32, ()>,
     native_new: TypedFunc<(i32, i32), i32>,
     native_get: TypedFunc<i32, i32>,
     promise_new: Option<TypedFunc<i32, i32>>,
+    /// A debug build's switch
+    debug: Option<Global>,
 }
 
 /// What a store holds: the instance's state as host.go's Instance has it.
 pub(crate) struct State {
-    script: Arc<ScriptInner>,
+    pub(super) script: Arc<ScriptInner>,
     data: Box<dyn Any + Send>,
     /// The error the script reported (fail, or a native's) before it trapped
     err: Option<Error>,
     rt: Option<Runtime>,
     id: u64,
     /// The class of its object; None for an instance of functions
-    class: Option<usize>,
-    this: i32,
+    pub(super) class: Option<usize>,
+    pub(super) this: i32,
     /// Handles of objects handed out during the last call
     temp: Vec<i32>,
     kept: Vec<i32>,
     /// Every handle the host holds: this, temp and kept
     live: HashSet<i32>,
-    nat_objs: HashMap<i32, NativeObject>,
+    pub(super) nat_objs: HashMap<i32, NativeObject>,
     nat_idx: HashMap<usize, i32>,
     nat_free: Vec<i32>,
     nat_next: i32,
     /// The promises natives made that the host hasn't settled yet
     pending: usize,
+    /// Who is told about its statements, and the calls under way as they told
+    pub(super) debugger: Option<Arc<dyn Debugger>>,
+    pub(super) calls: Vec<Told>,
     /// The script's own exports, with how many results each gives
     fns: HashMap<String, (Func, usize)>,
+}
+
+impl State {
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn host_data(&self) -> &(dyn Any + Send) {
+        &*self.data
+    }
 }
 
 /// The "alo" module every script imports.
@@ -122,12 +138,18 @@ pub(crate) fn imports(engine: &Engine) -> Linker<State> {
         }
     })
     .expect("alo.release");
+    l.func_wrap(
+        "alo",
+        "stop",
+        |mut c: Caller<'_, State>, func: i32, pos: i32, depth: i32| debug::stop(&mut c, func, pos, depth),
+    )
+    .expect("alo.stop");
     l
 }
 
 // ---- memory ----
 
-fn rt(cx: &impl AsContext<Data = State>) -> Runtime {
+pub(super) fn rt(cx: &impl AsContext<Data = State>) -> Runtime {
     cx.as_context().data().rt.clone().expect("an instance's runtime")
 }
 
@@ -148,7 +170,16 @@ fn read<const N: usize>(cx: &impl AsContext<Data = State>, addr: u32) -> [u8; N]
     data.get(a..a + N).and_then(|b| b.try_into().ok()).unwrap_or([0; N])
 }
 
-fn u32_at(cx: &impl AsContext<Data = State>, addr: u32) -> u32 {
+/// Copies n bytes at addr into out, which it replaces.
+pub(super) fn read_block(cx: &impl AsContext<Data = State>, addr: u32, n: usize, out: &mut Vec<u8>) {
+    let mem = rt(cx).memory;
+    let data = mem.data(cx.as_context());
+    let a = addr as usize;
+    out.clear();
+    out.extend_from_slice(data.get(a..a + n).unwrap_or_default());
+}
+
+pub(super) fn u32_at(cx: &impl AsContext<Data = State>, addr: u32) -> u32 {
     u32::from_le_bytes(read(cx, addr))
 }
 
@@ -161,12 +192,12 @@ fn write_bytes(cx: &mut impl AsContextMut<Data = State>, addr: u32, b: &[u8]) {
     }
 }
 
-fn read_string(cx: &impl AsContext<Data = State>, p: u32) -> String {
+pub(super) fn read_string(cx: &impl AsContext<Data = State>, p: u32) -> String {
     let n = u32_at(cx, p + 12);
     read_bytes(cx, p + HEADER, n)
 }
 
-fn write_slot(cx: &mut impl AsContextMut<Data = State>, addr: u32, raw: u64, t: &TypeMeta) {
+pub(super) fn write_slot(cx: &mut impl AsContextMut<Data = State>, addr: u32, raw: u64, t: &TypeMeta) {
     if t.is("n") {
         write_bytes(cx, addr, &raw.to_le_bytes());
     } else {
@@ -174,7 +205,7 @@ fn write_slot(cx: &mut impl AsContextMut<Data = State>, addr: u32, raw: u64, t: 
     }
 }
 
-fn read_slot(cx: &impl AsContext<Data = State>, addr: u32, t: &TypeMeta) -> u64 {
+pub(super) fn read_slot(cx: &impl AsContext<Data = State>, addr: u32, t: &TypeMeta) -> u64 {
     if t.is("n") {
         u64::from_le_bytes(read(cx, addr))
     } else {
@@ -198,7 +229,7 @@ fn trapped(cx: &impl AsContext<Data = State>, e: wasmtime::Error) -> Error {
 
 /// Calls one of the runtime's exports from the host, while a call may be under way: an error is this call's own,
 /// never one an earlier call left.
-fn helper<P: wasmtime::WasmParams, R: wasmtime::WasmResults>(
+pub(super) fn helper<P: wasmtime::WasmParams, R: wasmtime::WasmResults>(
     cx: &mut impl AsContextMut<Data = State>,
     f: &TypedFunc<P, R>,
     args: P,
@@ -217,14 +248,14 @@ fn helper<P: wasmtime::WasmParams, R: wasmtime::WasmResults>(
     }
 }
 
-fn new_string(cx: &mut impl AsContextMut<Data = State>, s: &str) -> Result<u32, Error> {
+pub(super) fn new_string(cx: &mut impl AsContextMut<Data = State>, s: &str) -> Result<u32, Error> {
     let f = rt(cx).str_new;
     let p = helper(cx, &f, s.len() as i32)? as u32;
     write_bytes(cx, p + HEADER, s.as_bytes());
     Ok(p)
 }
 
-fn handle_get(cx: &mut impl AsContextMut<Data = State>, h: i32) -> Result<u32, Error> {
+pub(super) fn handle_get(cx: &mut impl AsContextMut<Data = State>, h: i32) -> Result<u32, Error> {
     let f = rt(cx).handle_get;
     Ok(helper(cx, &f, h)? as u32)
 }
@@ -258,7 +289,7 @@ fn val_raw(v: &Val) -> u64 {
 }
 
 /// Calls a script's export with its arguments, giving its result (0 for none).
-fn call_export(cx: &mut impl AsContextMut<Data = State>, name: &str, args: &[Val]) -> Result<u64, Error> {
+pub(super) fn call_export(cx: &mut impl AsContextMut<Data = State>, name: &str, args: &[Val]) -> Result<u64, Error> {
     let found = cx.as_context().data().fns.get(name).cloned();
     let (f, results) = match found {
         Some(f) => f,
@@ -281,7 +312,15 @@ fn call_export(cx: &mut impl AsContextMut<Data = State>, name: &str, args: &[Val
 
 // ---- values across the boundary ----
 
-fn fits(v: &Value, t: &TypeMeta) -> bool {
+fn fits(meta: &super::ScriptMeta, v: &Value, t: &TypeMeta) -> bool {
+    // A record goes only where its signal class (or any signal) is wanted
+    if let Repr::Record(r) = &v.0 {
+        return match t.k.as_str() {
+            "g" => true,
+            "c" => meta.classes.get(t.c).is_some_and(|c| c.signal && c.canon() == *r.class),
+            _ => false,
+        };
+    }
     match t.k.as_str() {
         "p" => matches!(v.0, Repr::Promise(_)),
         "n" => v.kind() == Kind::Number,
@@ -289,7 +328,7 @@ fn fits(v: &Value, t: &TypeMeta) -> bool {
         "b" => v.kind() == Kind::Bool,
         "a" => matches!(v.kind(), Kind::Array | Kind::Null),
         "m" => matches!(v.kind(), Kind::Map | Kind::Null),
-        "c" | "i" => matches!(v.kind(), Kind::Object | Kind::Null),
+        "c" | "i" | "g" => matches!(v.kind(), Kind::Object | Kind::Null),
         "v" => true,
         _ => false,
     }
@@ -297,8 +336,9 @@ fn fits(v: &Value, t: &TypeMeta) -> bool {
 
 /// Turns a host value of type t into the script's representation, putting strings, arrays and maps into its
 /// memory.
-fn to_wasm(cx: &mut impl AsContextMut<Data = State>, v: &Value, t: &TypeMeta) -> Result<u64, Error> {
-    if !fits(v, t) {
+pub(super) fn to_wasm(cx: &mut impl AsContextMut<Data = State>, v: &Value, t: &TypeMeta) -> Result<u64, Error> {
+    let script = cx.as_context().data().script.clone();
+    if !fits(&script.meta, v, t) {
         return Err(Error::host(format!("a {} is no {}", v.kind(), t.name)));
     }
     match &v.0 {
@@ -385,6 +425,31 @@ fn to_wasm(cx: &mut impl AsContextMut<Data = State>, v: &Value, t: &TypeMeta) ->
             st.nat_objs.insert(nh, obj.clone());
             Ok(u64::from(helper(cx, &r.native_new, (cls as i32, nh))? as u32))
         }
+        Repr::Record(rec) => {
+            let Some(cls) = script
+                .meta
+                .classes
+                .iter()
+                .position(|c| c.signal && c.canon() == *rec.class)
+            else {
+                return Err(Error::host(format!("the script has no signal {}", rec.class)));
+            };
+            let cm = &script.meta.classes[cls];
+            let mut raw = Vec::with_capacity(cm.fields.len());
+            for f in &cm.fields {
+                let Some(v) = rec.get(&f.name) else {
+                    return Err(Error::host(format!("the signal {} has no {}", rec.name(), f.name)));
+                };
+                let x = to_wasm(cx, v, &f.typ)
+                    .map_err(|e| Error::host(format!("{} of the signal {}: {e}", f.name, rec.name())))?;
+                raw.push(x);
+            }
+            let p = call_export(cx, &format!("n{cls}"), &[])? as u32;
+            for (f, x) in cm.fields.iter().zip(raw) {
+                write_slot(cx, p + f.offset, x, &f.typ);
+            }
+            Ok(u64::from(p))
+        }
         _ => Err(Error::host(format!("a {} is no {}", v.kind(), t.name))),
     }
 }
@@ -433,6 +498,17 @@ fn from_wasm(cx: &mut impl AsContextMut<Data = State>, raw: u64, t: &TypeMeta) -
     let Some(cm) = usize::try_from(cls).ok().and_then(|c| script.meta.classes.get(c)) else {
         return Err(Error::host("the script gave something that isn't an object"));
     };
+    if cm.signal {
+        let mut fields = Vec::with_capacity(cm.fields.len());
+        for f in &cm.fields {
+            let raw = read_slot(cx, p + f.offset, &f.typ);
+            fields.push((f.name.as_str().into(), from_wasm(cx, raw, &f.typ)?));
+        }
+        return Ok(Value::record(crate::Record {
+            class: cm.canon().into(),
+            fields,
+        }));
+    }
     if cm.native {
         let nh = u32_at(cx, p + 16) as i32;
         return match cx.as_context().data().nat_objs.get(&nh) {
@@ -509,6 +585,7 @@ fn native(cx: &mut Caller<'_, State>, id: i32, pos: i32) -> Result<(), Error> {
         &mut Call {
             caller: cx,
             result: &nm.result,
+            pos,
         },
         &this,
         &args,
@@ -525,7 +602,7 @@ fn native(cx: &mut Caller<'_, State>, id: i32, pos: i32) -> Result<(), Error> {
     if nm.result.is("v") {
         return Ok(());
     }
-    if !fits(&out, &nm.result) {
+    if !fits(&script.meta, &out, &nm.result) {
         return Err(meta.error_at(pos, format!("{member} gave a {}, not a {}", out.kind(), nm.result.name)));
     }
     let r = to_wasm(cx, &out, &nm.result).map_err(|e| meta.error_at(pos, format!("{member}: {e}")))?;
@@ -537,9 +614,18 @@ fn native(cx: &mut Caller<'_, State>, id: i32, pos: i32) -> Result<(), Error> {
 pub struct Call<'a, 'b> {
     caller: &'a mut Caller<'b, State>,
     result: &'a TypeMeta,
+    pos: i32,
 }
 
 impl Call<'_, '_> {
+    /// Where the script makes the call: the module, the line and the column (from 1).
+    pub fn place(&self) -> (String, i32, i32) {
+        match self.caller.data().script.meta.error_at(self.pos, "") {
+            Error::Script(e) => (e.module, e.line, e.col),
+            _ => Default::default(),
+        }
+    }
+
     /// What the host gave the instance ([`Script::new_instance`]) this call came from, when it is a T.
     pub fn data<T: Any>(&self) -> Option<&T> {
         self.caller.data().data.downcast_ref()
@@ -591,8 +677,8 @@ impl Call<'_, '_> {
 /// its own. Objects of the script it hands the host (results, natives' arguments) stay valid until the host's next
 /// call into it, unless the host keeps them ([`Instance::keep`]). Dropping it frees it.
 pub struct Instance {
-    store: Store<State>,
-    script: Script,
+    pub(super) store: Store<State>,
+    pub(super) script: Script,
 }
 
 impl std::fmt::Debug for Instance {
@@ -619,6 +705,8 @@ impl Instance {
             nat_free: Vec::new(),
             nat_next: 1,
             pending: 0,
+            debugger: script.0.debugger.clone().filter(|_| script.0.debug.is_some()),
+            calls: Vec::new(),
             fns: HashMap::new(),
         };
         let mut store = Store::new(super::engine(), state);
@@ -650,6 +738,7 @@ impl Instance {
             native_new: typed!("__native_new"),
             native_get: typed!("__native_get"),
             promise_new: inst.get_typed_func(&mut store, "__promise_new").ok(),
+            debug: inst.get_global(&mut store, debug::DEBUG_GLOBAL),
         };
         store.data_mut().rt = Some(rt);
         let mut inst = Instance {
@@ -687,14 +776,19 @@ impl Instance {
         self.end()
     }
 
-    fn begin(&mut self) {
+    pub(super) fn begin(&mut self) {
         self.store.data_mut().err = None;
-        let f = rt(&self.store).begin;
-        let _ = f.call(&mut self.store, ());
+        let rt = rt(&self.store);
+        let _ = rt.begin.call(&mut self.store, ());
+        if let (Some(switch), Some(dbg)) = (rt.debug, &self.store.data().debugger) {
+            let on = i32::from(dbg.watching());
+            self.store.data_mut().calls.clear();
+            let _ = switch.set(&mut self.store, Val::I32(on));
+        }
     }
 
     /// Ends a call: it collects when it is time, and fails when the instance keeps more than MaxHeap.
-    fn end(&mut self) -> Result<(), Error> {
+    pub(super) fn end(&mut self) -> Result<(), Error> {
         let f = rt(&self.store).end;
         let live = helper(&mut self.store, &f, ())?;
         let st = self.store.data();
@@ -806,7 +900,7 @@ impl Instance {
             return Err(Error::host(format!("{name} takes {}", plural(fm.params.len()))));
         }
         for (a, p) in args.iter().zip(&fm.params) {
-            if !fits(a, p) {
+            if !fits(meta, a, p) {
                 return Err(Error::host(format!("{name} wants a {}, not a {}", p.name, a.kind())));
             }
         }
@@ -815,11 +909,23 @@ impl Instance {
 
     fn call_on_handle(&mut self, this: i32, class: usize, method: &str, args: &[Value]) -> Result<Value, Error> {
         let script = self.script.clone();
-        let cm = &script.0.meta.classes[class];
-        let m = match cm.methods.get(method) {
+        let meta = &script.0.meta;
+        let cm = &meta.classes[class];
+        let mut m = match cm.methods.get(method) {
             Some(m) if !m.private && !m.export.is_empty() => m,
             _ => return Err(Error::host(format!("{} has no method {method}", cm.name))),
         };
+        // Of several methods of the name, the first the arguments fit
+        if let Some(o) = cm.overloads.get(method).and_then(|os| {
+            os.iter().find(|o| {
+                !o.private
+                    && !o.export.is_empty()
+                    && o.params.len() == args.len()
+                    && args.iter().zip(&o.params).all(|(a, p)| fits(meta, a, p))
+            })
+        }) {
+            m = o;
+        }
         if args.len() != m.params.len() {
             return Err(Error::host(format!(
                 "{}.{method} takes {}",
@@ -828,7 +934,7 @@ impl Instance {
             )));
         }
         for (a, p) in args.iter().zip(&m.params) {
-            if !fits(a, p) {
+            if !fits(meta, a, p) {
                 return Err(Error::host(format!(
                     "{}.{method} wants a {}, not a {}",
                     cm.name,
@@ -968,6 +1074,18 @@ impl Instance {
         from_wasm(&mut self.store, raw, &f.typ).ok()
     }
 
+    /// The object's fields, inherited ones first, private ones too: each one's name and its type as the language
+    /// writes it (tools show them with [`Instance::get`]).
+    pub fn fields(&self) -> Vec<(&str, &str)> {
+        let fields = self.class_meta().into_iter().flat_map(|cm| &cm.fields);
+        fields.map(|f| (f.name.as_str(), f.typ.name.as_str())).collect()
+    }
+
+    /// The script it was made of.
+    pub fn script(&self) -> &Script {
+        &self.script
+    }
+
     /// What the host gave the instance, when it is a T.
     pub fn data<T: Any>(&self) -> Option<&T> {
         self.store.data().data.downcast_ref()
@@ -1012,7 +1130,7 @@ impl Instance {
             }
             ("__promise_reject", err.clone())
         } else {
-            if !r.0.value.is("v") && !fits(v, &r.0.value) {
+            if !r.0.value.is("v") && !fits(&self.script.0.meta, v, &r.0.value) {
                 return Err(Error::host(format!("a {} is no {}", v.kind(), r.0.value.name)));
             }
             (

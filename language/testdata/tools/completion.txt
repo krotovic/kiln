@@ -217,3 +217,14 @@ export function main(): void {
 -- completions --
 + size
 + add
+
+=== a signal's fields
+-- script/main --
+signal Opened(door: string, by: string)
+export function main(): void {
+  const s = new Opened("a", "b")
+  s.‸
+}
+-- completions --
++ door
++ by

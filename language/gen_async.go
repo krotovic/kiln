@@ -147,7 +147,7 @@ func (g *gen) collectAsync(add func(*classInfo)) {
 			case d.class != nil && !d.sym.class.native:
 				ci := d.sym.class
 				for _, md := range d.class.methods {
-					if fn := ci.methods[md.name]; fn != nil && fn.owner == ci && fn.async {
+					if fn := ci.byDecl[md]; fn != nil && fn.async {
 						add(g.frameClass(fn))
 					}
 				}
@@ -219,6 +219,7 @@ func (g *gen) emitAsync(fn *funcInfo, class *classInfo) {
 	f, pos := g.funcs[fn], g.pos(fn.mod, fn.pos)
 	frame, p := f.Local(wasm.I32), f.Local(wasm.I32)
 	g.prologue(f, pos)
+	g.enter(f, fn)
 	f.I32Const(int32(classSize(info.class))).I32Const(int32(tagClass + g.classIdx[info.class])).I32Const(pos)
 	f.Call(g.runtime("alloc")).LocalSet(frame)
 	f.I32Const(promiseKind(fn.result.elem)).I32Const(pos).Call(g.runtime("promise_new")).LocalSet(p)
@@ -252,6 +253,7 @@ func (g *gen) emitAsync(fn *funcInfo, class *classInfo) {
 	}
 	ag.rs = r.Local(wasm.I32)
 	g.prologue(r, pos)
+	g.enter(r, fn)
 	if class != nil {
 		r.LocalGet(ag.frame).I32Load(slotOff(frameThis)).LocalSet(fg.self)
 	}
@@ -351,6 +353,7 @@ func (fg *fgen) astmt(s irStmt) {
 	case *irIf:
 		f.LocalGet(ag.rs).Op(wasm.OpI32Eqz)
 		f.If(wasm.Result(wasm.I32))
+		fg.stop(s.pos)
 		fg.step(s.pos)
 		fg.expr(s.cond)
 		f.Else()
@@ -368,9 +371,12 @@ func (fg *fgen) astmt(s irStmt) {
 		}
 		f.End()
 	case *irLoop:
-		if s.init != nil {
-			fg.whenRunning(func() { fg.stmt(s.init) })
-		}
+		fg.whenRunning(func() {
+			fg.stop(s.pos)
+			if s.init != nil {
+				fg.quietly(func() { fg.stmt(s.init) })
+			}
+		})
 		exit := f.Block(wasm.Void)
 		top := f.Loop(wasm.Void)
 		fg.whenRunning(func() {
@@ -386,8 +392,9 @@ func (fg *fgen) astmt(s irStmt) {
 		fg.loops = fg.loops[:len(fg.loops)-1]
 		f.End()
 		if s.step != nil {
-			fg.stmt(s.step)
+			fg.quietly(func() { fg.stmt(s.step) })
 		}
+		fg.stop(s.pos)
 		f.Br(top)
 		f.End()
 		f.End()
@@ -395,6 +402,7 @@ func (fg *fgen) astmt(s irStmt) {
 		t := ag.temps[s]
 		a, n, st, i := t[0], t[1], t[2], t[3]
 		fg.whenRunning(func() {
+			fg.stop(s.pos)
 			fg.step(s.pos)
 			fg.expr(s.iter)
 			f.LocalTee(a)
@@ -421,6 +429,7 @@ func (fg *fgen) astmt(s irStmt) {
 		fg.loops = fg.loops[:len(fg.loops)-1]
 		f.End()
 		f.LocalGet(i).I32Const(1).Op(wasm.OpI32Add).LocalSet(i)
+		fg.stop(s.pos)
 		f.Br(top)
 		f.End()
 		f.End()
@@ -439,6 +448,7 @@ func (fg *fgen) await(s *irAwait) {
 	id := int32(ag.info.ids[s])
 	p := fg.tmp(wasm.I32)
 	fg.whenRunning(func() {
+		fg.stop(s.pos)
 		fg.step(s.pos)
 		fg.expr(s.promise)
 		f.LocalSet(p)

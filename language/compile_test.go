@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -412,6 +413,32 @@ export default class B extends A { g(s: string): string { return s.toUpperCase()
 	b := compileMain(t, src, DefaultScriptLimits)
 	if !bytes.Equal(a.Module(), b.Module()) {
 		t.Fatal("compiling the same script twice gave different modules")
+	}
+}
+
+func TestEveryCaseCompilesToTheSameModule(t *testing.T) {
+	files, err := filepath.Glob("testdata/scripts/*.txt")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no cases: %v", err)
+	}
+	compile := func(c *scriptCase) *Script {
+		s, _ := CompileScript("script/main", MapSource(c.modules), ScriptOptions{Hosts: []*HostModule{probeHost}})
+		return s
+	}
+	for _, file := range files {
+		for _, c := range readScriptCases(t, file) {
+			if c.compile != nil {
+				continue
+			}
+			t.Run(c.file+"/"+c.name, func(t *testing.T) {
+				first := compile(c).Module()
+				for range 10 {
+					if !bytes.Equal(first, compile(c).Module()) {
+						t.Fatal("two compilations of the same sources differ")
+					}
+				}
+			})
+		}
 	}
 }
 

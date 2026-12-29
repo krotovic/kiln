@@ -2,6 +2,8 @@
 //! `language/abi.go` defines (the imports, exports, memory layout, errors and metadata), as the Go host
 //! (`language/host.go`) and the browser's (`js/src/script.ts`) are.
 
+mod carry;
+mod debug;
 mod instance;
 mod meta;
 
@@ -14,6 +16,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use wasmtime::{Engine, InstancePre, Linker, Module};
 
+pub use debug::{DebugInfo, Debugger, Frame, Message, Place, Shape, Stand, Variable, Watch};
 use instance::State;
 pub use instance::{Call, Instance, MAX_PENDING_PROMISES};
 pub(crate) use meta::ScriptMeta;
@@ -197,6 +200,9 @@ pub(crate) struct ScriptInner {
     /// The native classes' indices by "module:name"
     pub(crate) native_classes: HashMap<String, usize>,
     pre: InstancePre<State>,
+    /// The names of a debug build, and who is told about its statements
+    pub(crate) debug: Option<debug::DebugMeta>,
+    pub(crate) debugger: Option<Arc<dyn Debugger>>,
 }
 
 /// A compiled script, whose module the host instantiates for each [`Instance`]. It is cheap to clone and safe to
@@ -215,6 +221,16 @@ impl fmt::Debug for Script {
 /// module that isn't given or was compiled against another definition file of one, and one whose natives the host
 /// doesn't give.
 pub fn load_script(module: &[u8], hosts: &[&HostModule]) -> Result<Script, Error> {
+    load(module, hosts, None)
+}
+
+/// The same for a module compiled for debugging (`ScriptOptions.Debug`), whose statements the debugger is told
+/// about before they run. Another module runs as ever.
+pub fn load_script_debug(module: &[u8], hosts: &[&HostModule], debugger: Arc<dyn Debugger>) -> Result<Script, Error> {
+    load(module, hosts, Some(debugger))
+}
+
+fn load(module: &[u8], hosts: &[&HostModule], debugger: Option<Arc<dyn Debugger>>) -> Result<Script, Error> {
     let raw = meta::custom_section(module, meta::META_SECTION).ok_or_else(|| {
         Error::host(format!(
             "not a compiled script: it has no {} section",
@@ -282,6 +298,8 @@ pub fn load_script(module: &[u8], hosts: &[&HostModule]) -> Result<Script, Error
         native_names,
         native_classes,
         pre,
+        debug: debug::read_debug(module)?,
+        debugger,
     })))
 }
 
@@ -315,7 +333,16 @@ impl Class {
     pub fn satisfies(&self, i: &Interface) -> Result<(), String> {
         let cm = &self.script.0.meta.classes[self.idx];
         for m in &i.members {
-            let method = cm.methods.get(&m.name);
+            // Of several methods of the name, the one with the wanted signature
+            let method = cm.methods.get(&m.name).map(|first| {
+                cm.overloads
+                    .get(&m.name)
+                    .and_then(|os| {
+                        os.iter()
+                            .find(|o| o.canon == m.canon || async_for_void(&o.canon, &m.canon))
+                    })
+                    .unwrap_or(first)
+            });
             let field = cm.fields.iter().find(|f| f.name == m.name);
             if m.method {
                 let Some(cmm) = method else {
@@ -349,6 +376,18 @@ impl Class {
             }
         }
         Ok(())
+    }
+}
+
+impl Class {
+    /// Whether the class is a signal's.
+    pub fn is_signal(&self) -> bool {
+        self.script.0.meta.classes[self.idx].signal
+    }
+
+    /// The words written before a signal's `signal`.
+    pub fn tags(&self) -> &[String] {
+        &self.script.0.meta.classes[self.idx].tags
     }
 }
 

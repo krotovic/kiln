@@ -15,7 +15,8 @@ export type Value =
   | Map<number | string, Value>
   | ScriptObject
   | NativeObject
-  | ScriptPromise;
+  | ScriptPromise
+  | SignalRecord;
 
 /** A native function, method ("C.m") or field ("C.f") of a host module; self is the object for a method or field */
 export type NativeFunc = (call: Call, self: Value, args: Value[]) => Value | void;
@@ -71,6 +72,27 @@ export class ScriptObject {
   }
 }
 
+/**
+ * A signal as hosts carry it between scripts: the data of an object of a signal's class, apart from any script.
+ * className is the class as "module:Name"; fields are its fields, in their class's order.
+ */
+export class SignalRecord {
+  constructor(
+    readonly className: string,
+    readonly fields: [string, Value][],
+  ) {}
+
+  /** The class without its module */
+  get name(): string {
+    return this.className.slice(this.className.lastIndexOf(":") + 1);
+  }
+
+  /** The value of the field name */
+  get(name: string): Value | undefined {
+    return this.fields.find(([n]) => n === name)?.[1];
+  }
+}
+
 /** A promise a native made, as the script gets it */
 export class ScriptPromise {
   constructor(readonly resolver: Resolver) {}
@@ -120,7 +142,7 @@ export class ScriptError extends Error {
 
 // ---- the interface, as abi.go has it ----
 
-const ABI_VERSION = 2;
+const ABI_VERSION = 4;
 const META_SECTION = "alo.script";
 const SCRATCH = 16;
 const HEADER = 16;
@@ -131,7 +153,7 @@ const MAP_STR_KEYS = 1;
 const MAP_REF_VALS = 2;
 
 interface TypeMeta {
-  k: "n" | "s" | "b" | "v" | "a" | "m" | "c" | "i" | "p";
+  k: "n" | "s" | "b" | "v" | "a" | "m" | "c" | "i" | "g" | "p";
   e?: TypeMeta;
   key?: TypeMeta;
   c?: number;
@@ -171,7 +193,12 @@ interface ClassMeta {
   size: number;
   fields: FieldMeta[];
   methods: Record<string, MethodMeta>;
+  /** For a name the class has several methods of: all of them, in declaration order */
+  overloads?: Record<string, MethodMeta[]>;
   ctor: TypeMeta[];
+  /** A signal's class: hosts carry its objects as SignalRecords */
+  signal?: boolean;
+  tags?: string[];
 }
 
 interface NativeMeta {
@@ -287,6 +314,9 @@ export class Script {
     if (!fm) throw new Error(`${this.meta.entry} exports no function ${name}`);
     const params = fm.params;
     if (args.length !== params.length) throw new Error(`${name} takes ${params.length} arguments`);
+    params.forEach((p, i) => {
+      if (!fits(args[i], p, this.meta.classes)) throw new Error(`${name} wants a ${p.name}, not a ${kindOf(args[i])}`);
+    });
     const inst = new Instance(this, data, -1);
     inst.initConsts();
     return inst.invoke(fm.export, -1, args, params, fm.result);
@@ -305,7 +335,13 @@ type Exports = Record<string, (...args: number[]) => number> & { memory: WebAsse
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function fits(v: Value, t: TypeMeta): boolean {
+function fits(v: Value, t: TypeMeta, classes: ClassMeta[]): boolean {
+  // A record goes only where its signal class (or any signal) is wanted
+  if (v instanceof SignalRecord) {
+    if (t.k === "g") return true;
+    const c = t.k === "c" ? classes[t.c ?? 0] : undefined;
+    return !!c?.signal && `${c.module}:${c.name}` === v.className;
+  }
   switch (t.k) {
     case "n":
       return typeof v === "number";
@@ -319,6 +355,7 @@ function fits(v: Value, t: TypeMeta): boolean {
       return v === null || v instanceof Map;
     case "c":
     case "i":
+    case "g":
       return v === null || v instanceof ScriptObject || v instanceof NativeObject;
     case "p":
       return v instanceof ScriptPromise;
@@ -386,6 +423,8 @@ export class Instance {
         },
         fmod: (a: number, b: number) => a % b,
         release: (nh: number) => this.release(nh),
+        // a debug build's statements: this host doesn't switch them on
+        stop: () => {},
       },
     };
     const instance = new WebAssembly.Instance(script.module, imports);
@@ -509,14 +548,20 @@ export class Instance {
   callOn(obj: Value, method: string, ...args: Value[]): Value {
     const ref = this.own(obj);
     if (!ref) throw new Error(`${kindOf(obj)} isn't an object of this script`);
-    const cm = this.script.meta.classes[ref.classIndex];
-    const m = cm.methods[method];
+    const classes = this.script.meta.classes;
+    const cm = classes[ref.classIndex];
+    let m = cm.methods[method];
     if (!m || m.private || !m.export) throw new Error(`${cm.name} has no method ${method}`);
+    // Of several methods of the name, the first the arguments fit
+    m =
+      cm.overloads?.[method]?.find(
+        (o) => !o.private && !!o.export && o.params.length === args.length && args.every((a, i) => fits(a, o.params[i], classes)),
+      ) ?? m;
     if (args.length !== m.params.length) throw new Error(`${cm.name}.${method} takes ${m.params.length} arguments`);
     args.forEach((a, i) => {
-      if (!fits(a, m.params[i])) throw new Error(`${cm.name}.${method} wants a ${m.params[i].name}, not a ${kindOf(a)}`);
+      if (!fits(a, m.params[i], classes)) throw new Error(`${cm.name}.${method} wants a ${m.params[i].name}, not a ${kindOf(a)}`);
     });
-    return this.invoke(m.export, ref.handle, args, m.params, m.result);
+    return this.invoke(m.export!, ref.handle, args, m.params, m.result);
   }
 
   /** The instance's object */
@@ -576,7 +621,7 @@ export class Instance {
     }
     const right = fc
       ? v === null || (v instanceof NativeObject && v.className === fc.name && v.host.name === fc.module)
-      : fits(v, f.type);
+      : fits(v, f.type, this.script.meta.classes);
     if (!right) throw new Error(`${cm.name}.${name} is a ${f.type.name}, not a ${kindOf(v)}`);
     this.begin();
     const raw = this.run(() => this.toWasm(v, f.type));
@@ -605,7 +650,7 @@ export class Instance {
   }
 
   private toWasm(v: Value, t: TypeMeta): number {
-    if (!fits(v, t)) throw new Error(`a ${kindOf(v)} is no ${t.name}`);
+    if (!fits(v, t, this.script.meta.classes)) throw new Error(`a ${kindOf(v)} is no ${t.name}`);
     switch (t.k) {
       case "n":
         return v as number;
@@ -644,6 +689,20 @@ export class Instance {
       if (v.instance !== this) throw new Error("an object of another instance of the script");
       if (!this.live.has(v.handle)) throw new Error("an object of the script from an earlier call, which the host didn't keep");
       return this.ex.__handle_get(v.handle) >>> 0;
+    }
+    if (v instanceof SignalRecord) {
+      const classes = this.script.meta.classes;
+      const cls = classes.findIndex((c) => c.signal && `${c.module}:${c.name}` === v.className);
+      if (cls < 0) throw new Error(`the script has no signal ${v.className}`);
+      const cm = classes[cls];
+      const raw = cm.fields.map((f) => {
+        const fv = v.get(f.name);
+        if (fv === undefined) throw new Error(`the signal ${v.name} has no ${f.name}`);
+        return this.toWasm(fv, f.type);
+      });
+      const p = this.ex[`n${cls}`]() >>> 0;
+      cm.fields.forEach((f, i) => this.writeSlot(p + f.offset, raw[i], f.type));
+      return p;
     }
     if (v instanceof NativeObject) {
       const cls = this.classIndices.get(v.host.name + ":" + v.className);
@@ -694,6 +753,10 @@ export class Instance {
     const cls = (this.u32(p) & 0x7fffffff) - TAG_CLASS;
     const cm = this.script.meta.classes[cls];
     if (!cm) throw new Error("the script gave something that isn't an object");
+    if (cm.signal) {
+      const fields: [string, Value][] = cm.fields.map((f) => [f.name, this.fromWasm(this.readSlot(p + f.offset, f.type), f.type)]);
+      return new SignalRecord(`${cm.module}:${cm.name}`, fields);
+    }
     if (cm.native) {
       const obj = this.natObjs.get(this.u32(p + 16));
       if (!obj) throw new Error("a host object the instance no longer knows");
@@ -742,7 +805,7 @@ export class Instance {
       exportName = "__promise_reject";
       type = r.err;
     } else if (r.value.k !== "v") {
-      if (!fits(v, r.value)) throw new Error(`a ${kindOf(v)} is no ${r.value.name}`);
+      if (!fits(v, r.value, this.script.meta.classes)) throw new Error(`a ${kindOf(v)} is no ${r.value.name}`);
       if (r.value.k === "n") exportName = "__promise_resolve_f";
     }
     this.begin();
@@ -816,7 +879,7 @@ export class Instance {
       throw s.errorAt(pos, `${member}: ${String((e as Error)?.message ?? e)}`);
     }
     if (nm.result.k === "v") return;
-    if (out === undefined || !fits(out, nm.result)) {
+    if (out === undefined || !fits(out, nm.result, this.script.meta.classes)) {
       throw s.errorAt(pos, `${member} gave a ${out === undefined ? "nothing" : kindOf(out)}, not a ${nm.result.name}`);
     }
     this.writeSlot(SCRATCH, this.toWasm(out, nm.result), nm.result);

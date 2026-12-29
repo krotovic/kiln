@@ -1,0 +1,188 @@
+Code that is being written: the tools go on after syntax errors.
+
+=== every syntax error at once, one a line
+-- script/main --
+export function main(): void {
+  const a = 
+  let b = (1 + 2
+  log(
+  const c = 3 +
+}
+function broken( {
+}
+export const X = 1
+-- diagnostics --
+script/main:2:11: expected a value
+script/main:3:16: expected )
+script/main:4:6: expected , or )
+script/main:5:15: expected a value
+script/main:7:18: expected a parameter but found "{"
+
+=== members before a line that goes on with something else
+-- script/main --
+class Bag { size = 0; add(n: number): void { this.size += n } }
+export function main(): void {
+  const b = new Bag()
+  b.‸
+  b.add(1)
+  if (b.size > 0) {
+-- completions --
++ size
++ add
+
+=== members in an unfinished condition
+-- script/main --
+class Bag { size = 0; add(n: number): void { this.size += n } }
+export function main(): void {
+  const b = new Bag()
+  if (b.‸
+  b.add(1)
+}
+-- completions --
++ size
++ add
+
+=== names in an unfinished call
+-- script/main --
+export function main(): void {
+  const count = 1
+  const text = str(max(count, co‸
+  const later = 2
+}
+-- completions --
++ count
+- later
+
+=== a parameter of a function whose body has just begun
+-- script/main --
+class Bag {
+  add(amount: number): void {
+    this.size += ‸
+  size: number = 0
+}
+-- completions --
++ amount
++ this
+
+=== a type still to be written
+-- script/main --
+class Bag {}
+export function main(): void {
+  const b: ‸
+  const c = 1
+}
+-- completions --
++ Bag
++ string
+
+=== what a class can still hold
+-- script/main --
+interface Shape {
+  size: number
+  area(scale: number): number
+  label?(): string
+}
+class Base { hello(): void {} private own(): void {} }
+class Box extends Base implements Shape {
+  size: number = 0
+  ‸
+}
+-- completions --
++ area
++ label
++ hello
++ private
++ constructor
+- own
+- size
+- let
+
+=== what starts a declaration
+-- script/main --
+class Box {}
+‸
+-- completions --
++ class
++ export
++ function
+- return
+- Box
+
+=== nothing in comments and texts, and for new names
+-- script/main --
+export function main(): void {
+  // say b‸
+}
+-- completions --
+- let
+- main
+
+=== nothing in a text
+-- script/main --
+export function main(): void {
+  const s = "ma‸"
+}
+-- completions --
+- max
+- main
+
+=== classes after new
+-- script/main --
+import { Probe } from "test"
+class Box {}
+interface Shape {}
+export function main(): void {
+  const b = new ‸
+}
+-- completions --
++ Box
++ Map
+- Probe
+- Shape
+- main
+
+=== the outline and references around a broken line
+-- script/main --
+class Bag {
+  size: number = 0
+  add(n: number): void {
+    this.size +=
+  }
+  half
+  take(): number {
+    return this.si‸ze
+  }
+}
+-- symbols --
+class Bag
+  field size
+  method add
+  method take
+-- references --
+script/main:2:3
+script/main:4:10
+script/main:8:17
+-- hover --
+(field) Bag.size: number
+
+=== signature help over broken lines
+-- script/main --
+function mix(a: number, b: string): string { return b + str(a) }
+export function main(): void {
+  const x = 
+  mix(1, ‸
+  const y = mix(
+}
+-- signature --
+mix(a: number, b: string): string @ 1
+
+=== names from a module with a broken line are known
+-- script/util --
+export const LIMIT = 3
+export function shout(s: string): string { return s + }
+export function whisper( { }
+-- script/main --
+import { LIMIT, shout, gone } from "script/util"
+export function main(): string { gone(1); return sho‸ut("a") + LIMIT }
+-- hover --
+function shout(s: string): string

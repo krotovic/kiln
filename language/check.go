@@ -7,6 +7,7 @@ import (
 
 // checker loads a script's modules and checks them, turning each function into IR (ir.go).
 type checker struct {
+	debug   bool // makes a module for debugging (gen_debug.go)
 	limits  ScriptLimits
 	hosts   map[string]*HostModule
 	modules map[string]*moduleInfo
@@ -14,6 +15,8 @@ type checker struct {
 	diags   []Diagnostic
 	rec     *recorder            // what Analyze records; nil for CompileScript
 	remotes map[string]*funcInfo // the calls to other scripts, by signature (remote.go)
+	found   problems             // what else tools are told (problems.go)
+	env     map[string]*Type     // the type parameters of the generic interface being resolved
 }
 
 type symKind uint8
@@ -60,7 +63,7 @@ func newChecker(opts ScriptOptions) *checker {
 	if limits == (ScriptLimits{}) {
 		limits = DefaultScriptLimits
 	}
-	c := &checker{limits: limits, hosts: map[string]*HostModule{}, modules: map[string]*moduleInfo{}}
+	c := &checker{limits: limits, debug: opts.Debug, hosts: map[string]*HostModule{}, modules: map[string]*moduleInfo{}}
 	for _, h := range opts.Hosts {
 		c.hosts[h.Name] = h
 	}
@@ -68,11 +71,7 @@ func newChecker(opts ScriptOptions) *checker {
 }
 
 func (c *checker) errorf(m *moduleInfo, pos int, format string, args ...any) {
-	if len(c.diags) >= maxDiagnostics {
-		return
-	}
-	line, col := m.lineCol(pos)
-	c.diags = append(c.diags, Diagnostic{Module: m.id, Line: line, Col: col, Msg: sprintf(format, args...)})
+	c.report(m, pos, 0, SeverityError, sprintf(format, args...))
 }
 
 // compileError reports a parse error, whose Pos is the 1-based byte offset.
@@ -85,9 +84,9 @@ func (c *checker) compileError(m *moduleInfo, err error) {
 	c.errorf(m, 0, "%v", err)
 }
 
-// loadAll loads entry and everything it imports, depth first, so c.order lists every module after the ones it
-// imports. Import cycles are refused.
-func (c *checker) loadAll(entry string, src Source) {
+// loadAll loads the entries and everything they import, depth first, so c.order lists every module after the ones
+// it imports. Import cycles are refused. For a tool, modules with syntax errors are loaded as far as they can be read.
+func (c *checker) loadAll(src Source, entries ...string) {
 	state := map[string]uint8{} // 1 loading, 2 loaded
 	var visit func(id string, from *moduleInfo, pos int, path []string)
 	visit = func(id string, from *moduleInfo, pos int, path []string) {
@@ -110,7 +109,7 @@ func (c *checker) loadAll(entry string, src Source) {
 		case 2:
 			return
 		}
-		if len(state) >= c.limits.MaxModules {
+		if len(state) >= c.limits.MaxModules && len(entries) == 1 {
 			c.errorf(from, pos, "more than %d modules", c.limits.MaxModules)
 			return
 		}
@@ -126,20 +125,32 @@ func (c *checker) loadAll(entry string, src Source) {
 			return
 		}
 		m := newModule(id, text)
-		ast, err := parseModule(text, c.limits, false)
-		if err != nil {
+		var ast *moduleAST
+		if c.rec != nil {
+			var errs []*Error
+			ast, errs = parseTolerant(text, c.limits)
+			c.syntaxErrors(m, errs)
+			if ast == nil {
+				return
+			}
+		} else if ast, err = parseModule(text, c.limits, false); err != nil {
 			c.compileError(m, err)
 			return
 		}
 		m.ast = ast
 		c.modules[id] = m
 		for _, imp := range ast.imports {
+			if imp.from == "" {
+				continue // still to be written, and said so
+			}
 			m.imports = append(m.imports, imp.from)
 			visit(imp.from, m, imp.pos, append(path, id))
 		}
 		c.order = append(c.order, m)
 	}
-	visit(entry, nil, 0, nil)
+	for _, entry := range entries {
+		visit(entry, nil, 0, nil)
+	}
 }
 
 func indexOf(xs []string, x string) int {
@@ -187,6 +198,7 @@ func (c *checker) checkModule(m *moduleInfo) {
 	}
 	if c.rec != nil {
 		c.recordDecls(m)
+		c.unusedImports(m)
 	}
 }
 
@@ -196,8 +208,9 @@ func (c *checker) recordDecls(m *moduleInfo) {
 		if d.sym == nil {
 			continue
 		}
-		name, pos := d.name()
-		c.rec.add(m, pos, name, c.symbolRef(d.sym, true, nil))
+		if name, pos := d.name(); name != noName {
+			c.rec.add(m, pos, name, c.symbolRef(d.sym, true, nil))
+		}
 		switch {
 		case d.class != nil:
 			ci := d.sym.class
@@ -207,7 +220,7 @@ func (c *checker) recordDecls(m *moduleInfo) {
 				}
 			}
 			for _, md := range d.class.methods {
-				if fn := ci.methods[md.name]; fn != nil && fn.owner == ci {
+				if fn := ci.byDecl[md]; fn != nil {
 					c.rec.add(m, md.pos, md.name, methodRef(ci.name, fn, true))
 				}
 			}
@@ -230,7 +243,7 @@ func (c *checker) recordDecls(m *moduleInfo) {
 func (c *checker) bindImports(m *moduleInfo) {
 	for _, imp := range m.ast.imports {
 		target := c.modules[imp.from]
-		if c.rec != nil {
+		if c.rec != nil && imp.from != "" {
 			ref := Ref{Kind: RefModule, Detail: "module \"" + imp.from + "\""}
 			if target != nil {
 				ref.Def = &Location{Module: imp.from}
@@ -238,7 +251,7 @@ func (c *checker) bindImports(m *moduleInfo) {
 			c.rec.add(m, imp.fromPos, `"`+imp.from+`"`, ref)
 		}
 		for _, n := range imp.names {
-			if target == nil {
+			if target == nil || !target.declared {
 				// Its loading failed, and said why; its names go unchecked rather than unknown
 				if _, dup := m.symbols[n.alias]; !dup {
 					m.symbols[n.alias] = &symbol{kind: symInvalid, name: n.alias, mod: m, pos: n.pos}
@@ -247,7 +260,17 @@ func (c *checker) bindImports(m *moduleInfo) {
 			}
 			sym := target.exports[n.name]
 			if sym == nil {
-				c.errorf(m, n.pos, "%s doesn't export %s", imp.from, n.name)
+				if target.broken {
+					m.symbols[n.alias] = &symbol{kind: symInvalid, name: n.alias, mod: m, pos: n.pos}
+					continue
+				}
+				i := c.report(m, n.pos, 0, SeverityError, sprintf("%s doesn't export %s", imp.from, n.name))
+				if n.namePos >= 0 {
+					c.misspelled(i, m, n.namePos, n.name, sortedKeys(target.exports))
+				}
+				if c.rec != nil && m.symbols[n.alias] == nil {
+					m.symbols[n.alias] = &symbol{kind: symInvalid, name: n.alias, mod: m, pos: n.pos}
+				}
 				continue
 			}
 			if _, dup := m.symbols[n.alias]; dup {
@@ -277,15 +300,19 @@ func (c *checker) bindImports(m *moduleInfo) {
 func (c *checker) declare(m *moduleInfo) {
 	for _, d := range m.ast.decls {
 		name, pos := d.name()
-		if _, dup := m.symbols[name]; dup || builtinNames[name] {
+		_, dup := m.symbols[name]
+		dup = dup || builtinNames[name]
+		if dup {
 			c.errorf(m, pos, "%s is already declared", name)
-			continue
+			if c.rec == nil {
+				continue
+			}
 		}
 		sym := &symbol{name: name, mod: m, pos: pos}
 		switch {
 		case d.class != nil:
 			ci := &classInfo{name: name, mod: m, pos: pos, decl: d.class, native: d.class.native, isError: d.class.isError,
-				fieldByName: map[string]*fieldInfo{}, methods: map[string]*funcInfo{}}
+				signal: d.class.signal, tags: d.class.tags, fieldByName: map[string]*fieldInfo{}, methods: map[string]*funcInfo{}}
 			ci.typ = &Type{kind: tClass, class: ci}
 			sym.kind, sym.class = symClass, ci
 		case d.iface != nil:
@@ -307,8 +334,11 @@ func (c *checker) declare(m *moduleInfo) {
 			sym.kind, sym.konst = symConst, &constInfo{decl: d.konst, slot: len(m.consts), mod: m}
 			m.consts = append(m.consts, sym.konst)
 		}
-		m.symbols[name] = sym
 		d.sym = sym
+		if dup || name == noName {
+			continue // a tool's: what is in it is checked, but nothing finds it
+		}
+		m.symbols[name] = sym
 		if d.exported {
 			key := name
 			if d.isDefault {
@@ -317,6 +347,7 @@ func (c *checker) declare(m *moduleInfo) {
 			m.exports[key] = sym
 		}
 	}
+	m.declared = true
 }
 
 // declaredOnly stands for the natives of a host module given as declarations: compiling never calls them.
@@ -348,6 +379,11 @@ func (c *checker) resolveType(m *moduleInfo, te *typeExpr) *Type {
 	}
 	var t *Type
 	switch te.name {
+	case "":
+		for _, a := range te.args {
+			c.resolveType(m, a)
+		}
+		return typInvalid // still to be written
 	case "number":
 		t = typNumber
 	case "string":
@@ -382,16 +418,44 @@ func (c *checker) resolveType(m *moduleInfo, te *typeExpr) *Type {
 		t = arrayOf(c.resolveType(m, te.args[0]))
 	case "Promise":
 		t = c.resolvePromise(m, te)
+	case "Signal":
+		if m.symbols["Signal"] == nil {
+			t = signalBase.typ
+			break
+		}
+		fallthrough
 	default:
+		if p, ok := c.env[te.name]; ok {
+			t = p
+			if len(te.args) > 0 {
+				c.errorf(m, te.pos, "%s takes no type arguments", te.name)
+			}
+			break
+		}
 		sym := m.symbols[te.name]
 		switch {
 		case sym == nil:
-			c.errorf(m, te.pos, "unknown type %s", te.name)
+			if m.ast != nil && m.ast.unread {
+				return typInvalid
+			}
+			i := c.report(m, te.pos, 0, SeverityError, sprintf("unknown type %s", te.name))
+			if i >= 0 && c.rec != nil {
+				names := []string{"number", "string", "bool", "Map", "Array", "Promise"}
+				for _, n := range sortedKeys(m.symbols) {
+					if isType(m.symbols[n]) {
+						names = append(names, n)
+					}
+				}
+				c.misspelled(i, m, te.pos, te.name, names)
+				c.found.unknown = append(c.found.unknown, unknownName{i, m, te.name, isType})
+			}
 			return typInvalid
 		case sym.kind == symInvalid:
 			return typInvalid
 		case sym.kind == symClass:
 			t = sym.class.typ
+		case sym.kind == symIface && len(sym.iface.decl.params) > 0:
+			t = c.instantiate(m, sym.iface, te)
 		case sym.kind == symIface:
 			t = sym.iface.typ
 		case sym.kind == symAlias:
@@ -406,13 +470,69 @@ func (c *checker) resolveType(m *moduleInfo, te *typeExpr) *Type {
 	}
 	if t.kind == tClass && t.class.decl.param != "" && m.symbols[te.name].kind == symClass {
 		t = c.resolveRemote(m, t.class, te)
-	} else if len(te.args) > 0 && te.name != "Map" && te.name != "Array" && te.name != "Promise" {
+	} else if len(te.args) > 0 && te.name != "Map" && te.name != "Array" && te.name != "Promise" &&
+		!(t.kind == tIface && t.iface.args != nil) && t.kind != tInvalid {
 		c.errorf(m, te.pos, "%s takes no type arguments", te.name)
 	}
 	for range te.dims {
 		t = arrayOf(t)
 	}
 	return t
+}
+
+// instantiate resolves a generic interface with the arguments written, Name<A, B>: an interface of its own for
+// each list of arguments, its type parameters standing for them.
+func (c *checker) instantiate(m *moduleInfo, ii *ifaceInfo, te *typeExpr) *Type {
+	params := ii.decl.params
+	if len(te.args) != len(params) {
+		names := make([]string, len(params))
+		for i, p := range params {
+			names[i] = p.name
+		}
+		what := "1 type"
+		if len(params) != 1 {
+			what = Num(float64(len(params))).String() + " types"
+		}
+		c.errorf(m, te.pos, "%s takes %s: %s<%s>", ii.name, what, ii.name, strings.Join(names, ", "))
+		return typInvalid
+	}
+	args := make([]*Type, len(params))
+	keys := make([]string, len(params))
+	texts := make([]string, len(params))
+	for i, a := range te.args {
+		args[i] = c.resolveType(m, a)
+		if args[i].kind == tInvalid {
+			return typInvalid
+		}
+		if p := params[i]; p.bound != nil {
+			saved := c.env
+			c.env = nil
+			bound := c.resolveType(ii.mod, p.bound)
+			c.env = saved
+			if !assignable(args[i], bound) {
+				c.errorf(m, a.pos, "%s of %s is a %s, and %s is not one", p.name, ii.name, bound, args[i])
+				return typInvalid
+			}
+		}
+		keys[i], texts[i] = canon(args[i]), args[i].String()
+	}
+	key := strings.Join(keys, ", ")
+	if inst := ii.instances[key]; inst != nil {
+		return inst.typ
+	}
+	inst := &ifaceInfo{name: ii.name + "<" + strings.Join(texts, ", ") + ">", mod: ii.mod, pos: ii.pos, decl: ii.decl,
+		fields: map[string]*fieldInfo{}, methods: map[string]*funcInfo{}, args: args, env: map[string]*Type{},
+		canonName: ii.name + "<" + key + ">"}
+	for i, p := range params {
+		inst.env[p.name] = args[i]
+	}
+	inst.typ = &Type{kind: tIface, iface: inst}
+	if ii.instances == nil {
+		ii.instances = map[string]*ifaceInfo{}
+	}
+	ii.instances[key] = inst
+	c.resolveIface(inst)
+	return inst.typ
 }
 
 // resolvePromise resolves Promise<T> (a promise that can't fail) or Promise<T, E>, which fails with the error
@@ -509,7 +629,26 @@ func (c *checker) resolveIface(ii *ifaceInfo) {
 		return
 	}
 	ii.state = 1
-	defer func() { ii.state = 2 }()
+	saved := c.env
+	defer func() { ii.state, c.env = 2, saved }()
+	switch {
+	case ii.env != nil:
+		c.env = ii.env
+	case len(ii.decl.params) > 0:
+		// The generic interface itself: its parameters stand for their bounds
+		c.env = map[string]*Type{}
+		for _, p := range ii.decl.params {
+			if c.env[p.name] != nil {
+				c.errorf(m, p.pos, "the type parameter %s is declared twice", p.name)
+			}
+			c.env[p.name] = typInvalid
+			if p.bound != nil {
+				c.env[p.name] = c.resolveType(m, p.bound)
+			}
+		}
+	default:
+		c.env = nil
+	}
 	add := func(name string, pos int, f *fieldInfo, fn *funcInfo) {
 		if old, ok := ii.methods[name]; ok {
 			if fn == nil || !old.sameSignature(fn) || old.optional != fn.optional {
@@ -583,6 +722,8 @@ func (c *checker) resolveClass(ci *classInfo) {
 			c.errorf(m, d.extends.pos, "a class extends a class, and %s is not one", t)
 		case t.class.native:
 			c.errorf(m, d.extends.pos, "%s is the host's, and can't be extended", t)
+		case t.class == signalBase || t.class.signal || ci.signal:
+			c.errorf(m, d.extends.pos, "a signal extends nothing, and nothing extends it: declare one with signal Name(params)")
 		case ci.native:
 			c.errorf(m, d.extends.pos, "a native class extends nothing")
 		case t.class.isError && !ci.isError:
@@ -604,6 +745,12 @@ func (c *checker) resolveClass(ci *classInfo) {
 		for k, v := range s.methods {
 			ci.methods[k] = v
 		}
+		for k, v := range s.overloads {
+			if ci.overloads == nil {
+				ci.overloads = map[string][]*funcInfo{}
+			}
+			ci.overloads[k] = append([]*funcInfo(nil), v...)
+		}
 	}
 	for _, f := range d.fields {
 		if _, dup := ci.fieldByName[f.name]; dup {
@@ -613,6 +760,8 @@ func (c *checker) resolveClass(ci *classInfo) {
 		fi := &fieldInfo{name: f.name, pos: f.pos, slot: len(ci.fields), owner: ci, private: f.private,
 			readonly: f.readonly || ci.native, decl: f, mod: m}
 		switch {
+		case f.name == probeName:
+			fi.typ = typInvalid
 		case f.typ != nil:
 			fi.typ = c.resolveType(m, f.typ)
 			if ci.native && fi.typ.kind == tPromise {
@@ -633,20 +782,27 @@ func (c *checker) resolveClass(ci *classInfo) {
 		ci.fields = append(ci.fields, fi)
 		ci.fieldByName[f.name] = fi
 	}
-	own := map[string]bool{}
+	// A class may have methods of one name with other parameters (overloads); one with the parameters of a base
+	// class's method overrides it.
+	own := map[string][]*funcInfo{}
 	for _, md := range d.methods {
-		if own[md.name] {
-			c.errorf(m, md.pos, "%s already has a method %s", ci.name, md.name)
-			continue
-		}
-		own[md.name] = true
 		if _, isField := ci.fieldByName[md.name]; isField {
 			c.errorf(m, md.pos, "%s already has a field %s", ci.name, md.name)
 			continue
 		}
 		fn := &funcInfo{name: md.name, mod: m, pos: md.pos, decl: md, owner: ci}
 		c.resolveSig(fn, md, m)
-		if base := ci.methods[md.name]; base != nil {
+		if len(own[md.name]) > 0 {
+			if ci.native {
+				c.errorf(m, md.pos, "%s already has a method %s", ci.name, md.name)
+				continue
+			}
+			if old := sameParams(own[md.name], fn); old != nil {
+				c.errorf(m, md.pos, "%s already has a method %s%s", ci.name, md.name, old.signature())
+				continue
+			}
+		}
+		if base := sameParams(ci.overloadsOf(md.name), fn); base != nil && base.owner != ci {
 			switch {
 			case base.private || fn.private:
 				c.errorf(m, md.pos, "%s overrides %s.%s, and one of them is private", md.name, base.owner.name, md.name)
@@ -655,13 +811,20 @@ func (c *checker) resolveClass(ci *classInfo) {
 			case fn.async != base.async && fn.result.kind != tInvalid:
 				c.errorf(m, md.pos, "%s overrides %s.%s, and only one of them is async", md.name, base.owner.name, md.name)
 			}
+		} else if base := ci.methods[md.name]; base != nil && base.owner != ci {
+			c.errorf(m, md.pos, "%s overrides %s.%s%s with another signature", md.name, base.owner.name, md.name, base.signature())
 		}
 		if ci.native {
 			if fn.native = c.native(m, ci.name+"."+md.name, md.pos); fn.native == nil {
 				continue
 			}
 		}
-		ci.methods[md.name] = fn
+		if ci.byDecl == nil {
+			ci.byDecl = map[*funcDecl]*funcInfo{}
+		}
+		ci.byDecl[md] = fn
+		own[md.name] = append(own[md.name], fn)
+		ci.addMethod(fn)
 	}
 	ctor := &funcInfo{name: "constructor", mod: m, pos: ci.pos, owner: ci, result: typVoid}
 	switch {
@@ -733,27 +896,33 @@ func (c *checker) compileFunc(fn *funcInfo, d *funcDecl, class *classInfo) {
 	for i, p := range d.params {
 		fc.declareParam(p.name, fn.params[i], p.pos)
 	}
-	body, done := fc.stmts(d.body.stmts)
+	body, done := fc.stmts(d.body)
 	result := fn.result
 	if fn.async && result.kind == tPromise {
 		result = result.elem
 	}
-	if result.kind != tVoid && result.kind != tInvalid && !done {
+	if result.kind != tVoid && result.kind != tInvalid && !done && !d.broken {
 		c.errorf(fn.mod, d.pos, "%s doesn't return a value on every path", fn.name)
 	}
-	fn.body, fn.locals = body, fc.slots
+	fc.unusedLocals(d.broken)
+	fc.pop(d.body.end)
+	fn.body, fn.locals, fn.vars = body, fc.slots, fc.vars
 }
 
 // compileClass checks a class's field values, methods and constructor, and the interfaces it implements.
 func (c *checker) compileClass(ci *classInfo) {
 	m, d := ci.mod, ci.decl
 	for _, it := range ci.implements {
-		if why := ci.satisfies(it); why != "" {
-			c.errorf(m, ci.pos, "%s doesn't implement %s: %s", ci.name, it.name, why)
+		if why := ci.satisfies(it); why != "" && !d.broken {
+			i := c.report(m, ci.pos, 0, SeverityError, sprintf("%s doesn't implement %s: %s", ci.name, it.name, why))
+			c.lacking(i, ci, it)
 		}
 	}
 	if ci.native {
 		return
+	}
+	if c.rec != nil && c.rec.probe != nil && ci.fieldByName[probeName] != nil && ci.fieldByName[probeName].owner == ci {
+		c.rec.probe.classMembers(ci)
 	}
 	for _, f := range ci.fields {
 		if f.owner != ci || f.decl.init == nil {
@@ -768,7 +937,7 @@ func (c *checker) compileClass(ci *classInfo) {
 		f.init = init
 	}
 	for _, md := range d.methods {
-		if fn := ci.methods[md.name]; fn != nil && fn.owner == ci {
+		if fn := ci.byDecl[md]; fn != nil {
 			c.compileFunc(fn, md, ci)
 		}
 	}
@@ -795,20 +964,24 @@ func (c *checker) compileClass(ci *classInfo) {
 	for i, p := range ctor.decl.params {
 		fc.declareParam(p.name, ctor.params[i], p.pos)
 	}
-	stmts := ctor.decl.body.stmts
+	block := ctor.decl.body
 	body := &irBlock{}
 	if ci.super != nil {
-		if len(stmts) == 0 || !isSuperCall(stmts[0]) {
-			c.errorf(m, ctor.pos, "the constructor of %s must call super(…) first", ci.name)
+		if len(block.stmts) == 0 || !isSuperCall(block.stmts[0]) {
+			if !ctor.decl.broken {
+				c.errorf(m, ctor.pos, "the constructor of %s must call super(…) first", ci.name)
+			}
 		} else {
-			body.stmts = append(body.stmts, fc.superCall(stmts[0].(*exprStmt).x.(*superCallNode)))
-			stmts = stmts[1:]
+			body.stmts = append(body.stmts, fc.superCall(block.stmts[0].(*exprStmt).x.(*superCallNode)))
+			block = &blockStmt{stmtBase: block.stmtBase, stmts: block.stmts[1:], spans: block.spans[1:], end: block.end}
 		}
 	}
 	body.stmts = append(body.stmts, inits)
-	rest, _ := fc.stmts(stmts)
+	rest, _ := fc.stmts(block)
+	fc.unusedLocals(ctor.decl.broken)
 	body.stmts = append(body.stmts, rest)
-	ctor.body, ctor.locals = body, fc.slots
+	fc.pop(block.end)
+	ctor.body, ctor.locals, ctor.vars = body, fc.slots, fc.vars
 }
 
 func isSuperCall(s stmt) bool {

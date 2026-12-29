@@ -123,8 +123,8 @@ func (fc *funcCtx) builtinMethod(n *methodCallNode, x irExpr, xt *Type) (irExpr,
 	pos := n.pos
 	bm := builtinMethods[xt.kind][n.name]
 	if bm == nil {
-		fc.errorf(pos, "a %s has no method %s", xt, n.name)
-		return bad, typInvalid
+		fc.lacks(pos, n.name, xt, true, "a %s has no method %s", xt, n.name)
+		return fc.rest(n.args)
 	}
 	fc.record(pos, n.name, builtinMethodRef(xt, n.name, bm))
 	params := bm.params(xt)

@@ -142,8 +142,9 @@ func classify(toks []token) []role {
 	return roles
 }
 
-// typeArgs reports whether the < at i opens a type's arguments: after Map, Array or Promise, or in Name<Type>, which
-// stands where a type does (after a : or a =, or a class's own name) and isn't a comparison.
+// typeArgs reports whether the < at i opens a type's arguments: after Map, Array or Promise, a generic interface's
+// parameters, or in Name<Type>, which stands where a type does (after a : or a =, a class's own name, or in what a
+// class extends or implements) and isn't a comparison.
 func typeArgs(toks []token, i int) bool {
 	is := func(i int, kind tokenKind, texts ...string) bool {
 		return i >= 0 && i < len(toks) && toks[i].kind == kind && (len(texts) == 0 || slices.Contains(texts, toks[i].text))
@@ -151,11 +152,11 @@ func typeArgs(toks []token, i int) bool {
 	if !is(i-1, tokIdent) {
 		return false
 	}
-	if is(i-1, tokIdent, "Map", "Array", "Promise") {
+	if is(i-1, tokIdent, "Map", "Array", "Promise") || is(i-2, tokIdent, "interface") {
 		return true
 	}
 	return is(i+1, tokIdent) && is(i+2, tokOp, ">") &&
-		(is(i-2, tokOp, ":", "<", ",") || is(i-2, tokIdent, "class") || is(i-4, tokIdent, "type"))
+		(is(i-2, tokOp, ":", "<", ",") || is(i-2, tokIdent, "class", "implements", "extends") || is(i-4, tokIdent, "type"))
 }
 
 // endsOperand reports whether a token ends an operand, so an operator after it is binary or postfix.

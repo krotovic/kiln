@@ -159,6 +159,9 @@ func assignable(from, to *Type) bool {
 	}
 	switch to.kind {
 	case tClass:
+		if to.class == signalBase {
+			return from.kind == tClass && from.class.signal
+		}
 		if from.kind == tClass {
 			return from.class.isA(to.class) && (from.of == nil || to.of == nil || identical(from.of, to.of))
 		}
@@ -185,12 +188,16 @@ type classInfo struct {
 	pos         int
 	decl        *classDecl
 	native      bool
-	isError     bool // an error class: what a Promise<T, E> fails with
-	hidden      bool // one the compiler makes: a promise, or an async function's frame
+	isError     bool     // an error class: what a Promise<T, E> fails with
+	hidden      bool     // one the compiler makes: a promise, or an async function's frame
+	signal      bool     // declared with signal Name(params): readonly fields only, which hosts carry as data
+	tags        []string // the words before its signal
 	super       *classInfo
 	fields      []*fieldInfo
 	fieldByName map[string]*fieldInfo
 	methods     map[string]*funcInfo
+	overloads   map[string][]*funcInfo  // the methods of names it has more than one of, in declaration order
+	byDecl      map[*funcDecl]*funcInfo // its own methods by their declarations
 	ctor        *funcInfo
 	implements  []*ifaceInfo
 	typ         *Type
@@ -211,6 +218,73 @@ type fieldInfo struct {
 	mod      *moduleInfo // where it is declared
 }
 
+// signalBase is the type Signal: any signal. No script declares it, and its values are of the signals' classes.
+var signalBase = func() *classInfo {
+	ci := &classInfo{name: "Signal", mod: newModule("kiln", ""), decl: &classDecl{name: "Signal"}, fieldByName: map[string]*fieldInfo{},
+		methods: map[string]*funcInfo{}, state: 2}
+	ci.typ = &Type{kind: tClass, class: ci}
+	return ci
+}()
+
+// overloadsOf lists c's methods called name: one, or its overloads.
+func (c *classInfo) overloadsOf(name string) []*funcInfo {
+	if o := c.overloads[name]; o != nil {
+		return o
+	}
+	if m := c.methods[name]; m != nil {
+		return []*funcInfo{m}
+	}
+	return nil
+}
+
+// addMethod adds fn to c's methods, replacing the one of the same parameters it overrides. The first of a
+// name stays what methods holds.
+func (c *classInfo) addMethod(fn *funcInfo) {
+	list := c.overloadsOf(fn.name)
+	if old := sameParams(list, fn); old != nil {
+		list = append([]*funcInfo(nil), list...)
+		for i, f := range list {
+			if f == old {
+				list[i] = fn
+			}
+		}
+	} else {
+		list = append(list, fn)
+	}
+	c.methods[fn.name] = list[0]
+	if len(list) > 1 {
+		if c.overloads == nil {
+			c.overloads = map[string][]*funcInfo{}
+		}
+		c.overloads[fn.name] = list
+	}
+}
+
+// overloadLike is c's method with fn's name and parameters, or nil.
+func (c *classInfo) overloadLike(fn *funcInfo) *funcInfo {
+	return sameParams(c.overloadsOf(fn.name), fn)
+}
+
+// sameParams is the function of fns with fn's parameter types, or nil.
+func sameParams(fns []*funcInfo, fn *funcInfo) *funcInfo {
+	for _, f := range fns {
+		if len(f.params) != len(fn.params) {
+			continue
+		}
+		same := true
+		for i := range f.params {
+			if !identical(f.params[i], fn.params[i]) {
+				same = false
+				break
+			}
+		}
+		if same {
+			return f
+		}
+	}
+	return nil
+}
+
 // isA reports whether c is base or derives from it.
 func (c *classInfo) isA(base *classInfo) bool {
 	for k := c; k != nil; k = k.super {
@@ -229,9 +303,10 @@ type funcInfo struct {
 	decl     *funcDecl
 	params   []*Type
 	names    []string
-	omit     int     // how many of the last parameters a call may leave out (name?: T)
-	result   *Type   // typVoid for none
-	locals   []*Type // its variables' types by slot, its parameters first
+	omit     int        // how many of the last parameters a call may leave out (name?: T)
+	result   *Type      // typVoid for none
+	locals   []*Type    // its variables' types by slot, its parameters first
+	vars     []localVar // their names and where they are, for debugging
 	body     *irBlock
 	native   NativeFunc
 	owner    *classInfo // methods and constructors
@@ -280,6 +355,12 @@ type ifaceInfo struct {
 	typ     *Type
 	state   uint8
 	bases   []*ifaceInfo // the interfaces it extends
+	// A generic interface's (interface Name<T>): its instances by their arguments' canon. An instance has the
+	// generic's declaration, with its type parameters standing for args (env).
+	instances map[string]*ifaceInfo
+	args      []*Type
+	env       map[string]*Type
+	canonName string // its name with the arguments' canon, as canon writes it
 }
 
 // extends reports whether i is base or extends it, directly or not.
@@ -304,8 +385,15 @@ type member struct {
 
 // satisfies says why c doesn't satisfy i, or "" when it does (satisfiesBy).
 func (c *classInfo) satisfies(i *ifaceInfo) string {
-	return satisfiesBy(i, func(name string) (member, bool) {
-		if m := c.methods[name]; m != nil {
+	return satisfiesBy(i, func(name, want string) (member, bool) {
+		if fns := c.overloadsOf(name); fns != nil {
+			m := fns[0]
+			for _, f := range fns {
+				if canonSig(f) == want || asyncForVoid(canonSig(f), want) {
+					m = f
+					break
+				}
+			}
 			return member{method: true, private: m.private, text: m.signature(), canon: canonSig(m)}, true
 		}
 		if f := c.fieldByName[name]; f != nil {
@@ -319,9 +407,15 @@ func (c *classInfo) satisfies(i *ifaceInfo) string {
 // field of i with the same type (a field i may change must not be readonly in it) and every method that isn't
 // optional with the same signature, all public. An optional method it has must match too. Compiled scripts are
 // checked by the same rules (Class.Satisfies).
-func satisfiesBy(i *ifaceInfo, get func(name string) (member, bool)) string {
+func satisfiesBy(i *ifaceInfo, get func(name, want string) (member, bool)) string {
 	for _, name := range i.order {
-		cm, has := get(name)
+		want := ""
+		if m, ok := i.methods[name]; ok {
+			want = canonSig(m)
+		} else {
+			want = canon(i.fields[name].typ)
+		}
+		cm, has := get(name, want)
 		if m, ok := i.methods[name]; ok {
 			if !has || !cm.method {
 				if has {

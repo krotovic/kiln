@@ -57,6 +57,7 @@ pub(crate) enum Repr {
     Array(Arc<Vec<Value>>),
     Map(Arc<MapValue>),
     Native(NativeObject),
+    Record(Arc<Record>),
     #[cfg(feature = "runtime")]
     Script(ScriptObject),
     #[cfg(feature = "runtime")]
@@ -124,7 +125,7 @@ impl Value {
             Repr::Null => Kind::Null,
             Repr::Array(_) => Kind::Array,
             Repr::Map(_) => Kind::Map,
-            Repr::Native(_) => Kind::Object,
+            Repr::Native(_) | Repr::Record(_) => Kind::Object,
             #[cfg(feature = "runtime")]
             Repr::Script(_) | Repr::Promise(_) => Kind::Object,
         }
@@ -188,6 +189,19 @@ impl Value {
         matches!(self.0, Repr::Null)
     }
 
+    /// A signal as hosts carry it, for a script that takes one of its class (or any, `Signal`).
+    pub fn record(r: Record) -> Value {
+        Value(Repr::Record(Arc::new(r)))
+    }
+
+    /// The signal the value holds, which a script gave the host.
+    pub fn as_record(&self) -> Option<&Record> {
+        match &self.0 {
+            Repr::Record(r) => Some(r),
+            _ => None,
+        }
+    }
+
     /// The name of an object's class: a host object's or a script object's.
     pub fn class_name(&self) -> Option<&str> {
         match &self.0 {
@@ -196,6 +210,27 @@ impl Value {
             Repr::Script(o) => Some(&o.0.class_name),
             _ => None,
         }
+    }
+}
+
+/// A signal as hosts carry it between scripts: the data of an object of a signal's class, apart from any script.
+#[derive(Clone, Debug)]
+pub struct Record {
+    /// The class, as "module:Name"
+    pub class: Arc<str>,
+    /// Its fields, in their class's order
+    pub fields: Vec<(Arc<str>, Value)>,
+}
+
+impl Record {
+    /// The class without its module.
+    pub fn name(&self) -> &str {
+        self.class.rsplit_once(':').map_or(&*self.class, |(_, n)| n)
+    }
+
+    /// The value of the field name.
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.fields.iter().find(|(n, _)| &**n == name).map(|(_, v)| v)
     }
 }
 
@@ -214,6 +249,7 @@ impl fmt::Display for Value {
             Repr::Array(_) => f.write_str("[array]"),
             Repr::Map(_) => f.write_str("[map]"),
             Repr::Native(o) => write!(f, "[{}]", o.class()),
+            Repr::Record(r) => write!(f, "[{}]", r.name()),
             #[cfg(feature = "runtime")]
             Repr::Script(o) => write!(f, "[{}]", o.0.class_name),
             #[cfg(feature = "runtime")]

@@ -221,11 +221,11 @@ func TestDiagnosticsFollowOpenDocumentsAndWhatImportsThem(t *testing.T) {
 	}
 	// A type error as one types, with its range
 	c.Notify("textDocument/didChange", map[string]any{"textDocument": map[string]any{"uri": "alo:/script/util", "version": 2},
-		"contentChanges": []map[string]any{{"text": "export function shout(s: string): string { return nope }\n"}}})
+		"contentChanges": []map[string]any{{"text": "export function shout(s: string): string { return s + nope }\n"}}})
 	for {
 		d := c.Diagnostics("alo:/script/util")
 		if len(d) == 1 {
-			if d[0].Message != "unknown name nope" || d[0].Range != (lsp.Range{Start: lsp.Position{Line: 0, Character: 50}, End: lsp.Position{Line: 0, Character: 54}}) {
+			if d[0].Message != "unknown name nope" || d[0].Range != (lsp.Range{Start: lsp.Position{Line: 0, Character: 54}, End: lsp.Position{Line: 0, Character: 58}}) {
 				t.Fatalf("util's diagnostics: %+v", d)
 			}
 			break
@@ -305,7 +305,7 @@ func TestLanguageFeatures(t *testing.T) {
 	if m = c.Call("textDocument/hover", lsptest.Pos("alo:/elsewhere", 0, 0)); m.Error == nil {
 		t.Fatal("a URI outside the scripts was read")
 	}
-	if m = c.Call("workspace/symbol", map[string]any{}); m.Error == nil || m.Error.Code != codeMethodNotFound {
+	if m = c.Call("textDocument/moniker", map[string]any{}); m.Error == nil || m.Error.Code != codeMethodNotFound {
 		t.Fatalf("an unknown method: %+v", m.Error)
 	}
 }
@@ -390,5 +390,122 @@ func TestHostModulesAreReadOnlyDefinitionFiles(t *testing.T) {
 	}
 	if m = c.Call("alo/source", map[string]any{"uri": "alo:/host/nope"}); m.Error == nil {
 		t.Fatal("an unknown host module was read")
+	}
+}
+
+func TestProblemsHaveSeveritiesAndQuickFixes(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.dial()
+	c.Initialize(nil)
+	uri := "alo:/script/greeter"
+	c.Open(uri, "alo", "import { Context } from \"host\"\n\nexport function main(): void {\n  const a = 1\n  log(shuot(\"a\"))\n}\nfunction shout(s: string): string { return s }\n")
+	got := c.Diagnostics(uri)
+	if len(got) != 4 || got[0].Severity != 2 || len(got[0].Tags) != 1 || got[2].Severity != 1 || len(got[2].Tags) != 0 {
+		t.Fatalf("diagnostics: %+v", got)
+	}
+	if got[2].Data == nil || got[2].Data.Fixes[0].Title != `Import log from "host"` || len(got[2].Data.Fixes[0].Edit.Changes[uri]) != 1 {
+		t.Fatalf("a diagnostic without its fixes: %+v", got[2])
+	}
+	fixes := func(line, from, to int) []lsp.CodeAction {
+		m := c.Call("textDocument/codeAction", map[string]any{"textDocument": map[string]any{"uri": uri}, "context": map[string]any{"diagnostics": []any{}},
+			"range": lsp.Range{Start: lsp.Position{Line: line, Character: from}, End: lsp.Position{Line: line, Character: to}}})
+		var out []lsp.CodeAction
+		if err := json.Unmarshal(m.Result, &out); err != nil {
+			t.Fatalf("codeAction: %s %+v", m.Result, m.Error)
+		}
+		return out
+	}
+	a := fixes(4, 3, 3)
+	if len(a) != 1 || a[0].Title != `Import log from "host"` || !a[0].IsPreferred || len(a[0].Edit.Changes[uri]) != 1 ||
+		a[0].Edit.Changes[uri][0].NewText != ", log" {
+		t.Fatalf("the fixes of an unknown function: %+v", a)
+	}
+	if a = fixes(4, 6, 11); len(a) != 1 || a[0].Title != "Change to shout" {
+		t.Fatalf("the fixes of a misspelled one: %+v", a)
+	}
+	if a = fixes(6, 0, 5); len(a) != 0 {
+		t.Fatalf("fixes where nothing is wrong: %+v", a)
+	}
+}
+
+func TestDiagnosticsOfEveryStoredScript(t *testing.T) {
+	f := newFixture(t, func(o *lsp.Options) { o.Everywhere, o.Watch = true, 20*time.Millisecond })
+	c := f.dial()
+	c.Initialize(nil)
+	// Breaking a script in the editor shows in the ones that import it, open or not
+	c.Open("alo:/script/util", "alo", "export function shout(n: number): number { return n }\n")
+	if d := c.Diagnostics("alo:/script/greeter"); len(d) != 1 || !strings.Contains(d[0].Message, "argument 1 of shout") {
+		t.Fatalf("diagnostics of a stored script: %+v", d)
+	}
+	c.Notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": "alo:/script/util"}})
+	if d := c.Diagnostics("alo:/script/greeter"); len(d) != 0 {
+		t.Fatalf("diagnostics that stay: %+v", d)
+	}
+}
+
+func TestNamesTheirMeaningAndWhereTheyAre(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.dial()
+	c.Initialize(nil)
+	uri := "alo:/script/greeter"
+	c.Open(uri, "alo", greeterScript)
+	m := c.Call("textDocument/semanticTokens/full", map[string]any{"textDocument": map[string]any{"uri": uri}})
+	var tokens struct{ Data []int }
+	_ = json.Unmarshal(m.Result, &tokens)
+	// The first is Behaviour in the import: an interface (1) of the host (4)
+	if len(tokens.Data)%5 != 0 || len(tokens.Data) < 60 || fmt.Sprint(tokens.Data[:5]) != "[0 9 9 1 4]" {
+		t.Fatalf("semanticTokens: %s %+v", m.Result, m.Error)
+	}
+	find := func(query string) []lsp.SymbolInformation {
+		m := c.Call("workspace/symbol", map[string]any{"query": query})
+		var out []lsp.SymbolInformation
+		if err := json.Unmarshal(m.Result, &out); err != nil {
+			t.Fatalf("workspace/symbol: %s %+v", m.Result, m.Error)
+		}
+		return out
+	}
+	if s := find("greet"); len(s) != 2 || s[0].Name != "Greeter" || s[0].Location.URI != uri || s[1].ContainerName != "Greeter" {
+		t.Fatalf("names with greet: %+v", s)
+	}
+	if s := find("oU"); len(s) == 0 || s[0].Name != "onUpdate" || s[0].Location.URI != "alo:/host/host" {
+		t.Fatalf("names with oU: %+v", s)
+	}
+	m = c.Call("textDocument/documentHighlight", lsptest.Pos(uri, 3, 4))
+	var marks []lsp.DocumentHighlight
+	_ = json.Unmarshal(m.Result, &marks)
+	if len(marks) != 2 || marks[1].Range.Start.Line != 4 {
+		t.Fatalf("documentHighlight: %s", m.Result)
+	}
+}
+
+func TestCompletionsBringTheirImports(t *testing.T) {
+	f := newFixture(t, nil)
+	c := f.dial()
+	c.Initialize(nil)
+	uri := "alo:/script/new"
+	c.Open(uri, "alo", "import { log } from \"host\"\nexport function main(): void {\n  sho\n}\n")
+	m := c.Call("textDocument/completion", lsptest.Pos(uri, 2, 5))
+	var list lsp.CompletionList
+	_ = json.Unmarshal(m.Result, &list)
+	seen := map[string]lsp.CompletionItem{}
+	for _, i := range list.Items {
+		seen[i.Label] = i
+	}
+	s := seen["shout"]
+	if s.LabelDetails == nil || s.LabelDetails.Description != "script/util" || s.InsertText != "shout($0)" || len(s.AdditionalTextEdits) != 1 ||
+		s.AdditionalTextEdits[0].NewText != "import { shout } from \"script/util\"\n" || s.AdditionalTextEdits[0].Range.Start.Line != 1 {
+		t.Fatalf("shout: %+v", s)
+	}
+	if l := seen["log"]; l.LabelDetails != nil || l.AdditionalTextEdits != nil {
+		t.Fatalf("log is imported already: %+v", l)
+	}
+	// Code that is broken isn't formatted: its brackets don't say how deep it is
+	m = c.Call("textDocument/formatting", map[string]any{"textDocument": map[string]any{"uri": uri}})
+	if m.Error != nil {
+		t.Fatalf("formatting: %+v", m.Error)
+	}
+	c.Notify("textDocument/didChange", map[string]any{"textDocument": map[string]any{"uri": uri, "version": 2}, "contentChanges": []map[string]any{{"text": "class {\n"}}})
+	if m = c.Call("textDocument/formatting", map[string]any{"textDocument": map[string]any{"uri": uri}}); m.Error == nil || !strings.Contains(m.Error.Message, "line 1") {
+		t.Fatalf("broken code was formatted: %s", m.Result)
 	}
 }
